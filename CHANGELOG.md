@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.19 — 2026-12-01
+
+- **Fixed: spaces vanishing in the search bar.** If you paused for a moment right after typing a space, the search box could delete it. Omnarr no longer rewrites the box while you're typing.
+
 ## 1.0.18 — 2026-10-16
 
 - **Better "For you" on real libraries.** A series or film franchise now counts as one taste, and only the themes most of its books share count: sixteen Wheel of Time novels no longer outvote everything else, and reasons name the series ("about dystopia, like The Hunger Games and Red Rising"). Reasons never lead with a broad shelf like "fantasy".

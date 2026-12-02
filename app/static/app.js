@@ -502,7 +502,10 @@ function clearAll() {
 }
 
 function syncControls() {
-  $("#q").value = params.get("q") || "";
+  // Don't overwrite what's being typed: the URL keeps the trimmed query, so rewriting the
+  // box would eat a space typed just before the 180 ms debounce fired.
+  const q = params.get("q") || "";
+  if ($("#q").value.trim() !== q) $("#q").value = q;
   $("#sort").value = params.get("sort") || "";
   for (const key of TEXT_PARAMS) {
     const control = $(`#${key}`);
