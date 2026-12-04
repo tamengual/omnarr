@@ -4,9 +4,12 @@ A wanted row is one book in one format (ebook | audiobook). A background tick:
   - marks it done once that format is in the library index,
   - follows its current Shelfmark download (complete / error / cancelled),
   - when due, searches Shelfmark again and queues the best ACCEPTABLE release it has not
-    tried before. Failures retry soon (another release); "nothing acceptable yet" waits
-    RETRY_DAYS before the next search. Nothing is ever given up on automatically.
+    tried before. A failure retries soon with another release, up to QUICK_TRIES in a row;
+    after that, and when nothing is acceptable yet, it waits RETRY_DAYS. A listing must name
+    the author (or be just the title) and have seeders, so a short title like "1984" does not
+    pull in every textbook and album with that year in its name. Nothing is ever given up on.
 """
+import html
 import json
 import logging
 import re
@@ -18,7 +21,8 @@ from . import normalize, requests_, search
 
 log = logging.getLogger("omnarr.wanted")
 RETRY_DAYS = 3
-QUICK_RETRY = 15 * 60          # after a failed download, try the next release soon
+QUICK_RETRY = 15 * 60          # after a failed download, try the next release soon ...
+QUICK_TRIES = 3                #   ... but only this many in a row, then wait RETRY_DAYS
 STUCK_DAYS = 2                 # "complete" in Shelfmark but not in the library after this -> search again
 
 FORMATS = {"ebook": ["epub", "kepub", "azw3", "mobi"], "audiobook": ["m4b", "m4a", "mp3"],
@@ -34,6 +38,22 @@ def shelfmark_type(fmt):
     return "audiobook" if fmt == "audiobook" else "ebook"
 PACK = re.compile(r"\b(collection|complete|series|saga|trilogy|omnibus|box\s*set|books?\s*\d+\s*(-|–|to|thru)\s*\d+|\d+\s*books)\b", re.I)
 JUNK = re.compile(r"\b(summary|study guide|sparknotes|cliffs?notes|analysis of|workbook)\b", re.I)
+# a translation or foreign edition (indexers rarely fill in the language)
+FOREIGN = re.compile(r"\b(german|deutsch|french|fran[cç]ais|traduction|italian[oa]?|ita|spanish|espa[nñ]ol|castellano|"
+                     r"polski|polish|czech|russian|japanese|portugu[eê]se?|dutch|nederlands|svenska|swedish|"
+                     r"h[oö]rbuch|vostfr)\b", re.I)
+# the wrong kind of thing for the format asked for (an album, a film, sheet music, a comic)
+WRONG_KIND = {
+    "ebook": re.compile(r"\b(mp3|m4b|flac|audio ?book|unabridged|narrated|2160p|1080p|720p|blu-?ray|dvd|"
+                        r"sheet music|guitar tab|graphic novel|cbz|cbr)\b", re.I),
+    "audiobook": re.compile(r"\b(epub|mobi|azw3?|graphic novel|cbz|cbr|2160p|1080p|720p|blu-?ray|dvd|sheet music)\b", re.I),
+    "comic": re.compile(r"\b(mp3|m4b|flac|audio ?book|2160p|1080p|720p|blu-?ray|dvd)\b", re.I),
+}
+# words that say nothing about WHICH book a listing is
+NOISE = set("""epub kepub mobi azw azw3 pdf ebook book books retail unabridged abridged audiobook m4b mp3 aac kbps
+narrated read by the a an of and en eng english edition ed novel vol volume part cbz cbr digital hq original
+complete classic classics version""".split())
+BY = re.compile(r"\bby\s+(.{2,60}?)(?=\s+(?:epub|kepub|mobi|azw3?|pdf|m4b|mp3)\b|\s*[\[\(]|$)", re.I)
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS wanted_books (
   id INTEGER PRIMARY KEY, work_id TEXT, title TEXT, author TEXT, format TEXT,
@@ -109,7 +129,44 @@ def search_now(state_path, wid):
 
 
 # ── release choice ───────────────────────────────────────────────────────────
-def acceptable(rel, want_title, fmt, tried):
+def _words(s):
+    return re.findall(r"[a-z0-9]+", html.unescape(s or "").lower())
+
+
+def _first_surname(author):
+    """Surname of the first credited author ("J. R. R. Tolkien; Christopher Tolkien" -> tolkien)."""
+    return normalize.surname(re.split(r"\s*;\s*", author or "")[0])
+
+
+def _title_matches(t, want_title, fmt, author):
+    """Is this listing the wanted book? A short or common title ("1984", "Cosmos", "Brave New
+    World") also turns up in textbooks, albums and comics, so a title somewhere in the name is
+    not enough: the author's surname must be there, or the name must BE the title with at most
+    a couple of extra words. Without a known author only the title is checked."""
+    first = re.split(r"\s+/\s+", want_title)[0]
+    want = normalize.normalize_word(normalize.display_title(first))
+    if not want or want not in normalize.normalize_word(html.unescape(t)):
+        return "title mismatch"
+    sn = _first_surname(author)
+    if not sn:
+        return ""
+    rtoks = _words(t)
+    if sn in rtoks:
+        m = BY.search(html.unescape(t))
+        if m and sn not in _words(m.group(1)):
+            return "different author"                  # "Ministry of Truth: ... Orwell's 1984 by Dorian Lynskey"
+        return ""
+    wtoks = set(_words(first))
+    extra = [w for w in rtoks if w not in wtoks and w not in NOISE and not w.isdigit() and len(w) > 1]
+    if fmt == "comic":                                 # "Avatar - The Last Airbender - <title> [CBZ]"
+        return "" if len(extra) <= 4 else "title mismatch"
+    bare = re.sub(r"^\s*(\[[^\]]*\]|\([^)]*\))\s*", "", html.unescape(t))
+    if normalize.normalize_word(bare).startswith(want) and len(extra) <= 2:
+        return ""                                      # "Animal Farm [EPUB]", "Misery"
+    return "title mismatch"
+
+
+def acceptable(rel, want_title, fmt, tried, author=None):
     if rel.get("source_id") in tried:
         return False, "already tried"
     t = rel.get("title") or ""
@@ -123,6 +180,12 @@ def acceptable(rel, want_title, fmt, tried):
     lang = (rel.get("language") or "").lower()
     if lang and lang not in ("en", "eng", "english"):
         return False, f"language {lang}"
+    if FOREIGN.search(t):
+        return False, "language"
+    if WRONG_KIND[fmt].search(t):
+        return False, "wrong kind"
+    if rel.get("seeders") == 0 and (rel.get("protocol") or "torrent") == "torrent":
+        return False, "no seeders"                     # it would only sit in qBittorrent
     size = rel.get("size_bytes") or 0
     lo, hi = SIZE[fmt]
     if size and not (lo <= size <= hi):
@@ -131,11 +194,8 @@ def acceptable(rel, want_title, fmt, tried):
         return False, "summary/guide"
     if PACK.search(t) and not PACK.search(want_title):
         return False, "pack/collection"
-    # "Mythos / Heroes" (two books in one listing): the first title is enough
-    want = normalize.normalize_word(normalize.display_title(re.split(r"\s+/\s+", want_title)[0]))
-    if not want or want not in normalize.normalize_word(t):
-        return False, "title mismatch"
-    return True, ""
+    why = _title_matches(t, want_title, fmt, author)
+    return (False, why) if why else (True, "")
 
 
 def _rank(rel, fmt):
@@ -225,8 +285,11 @@ def tick(cfg, state_path, index_path):
                 bucket, msg = _shelfmark_state(snapshot, row["current"])
                 if bucket in ("error", "cancelled"):
                     tried = json.loads(row["tried"] or "[]") + [row["current"]]
+                    # a few failures in a row: stop and wait, rather than work through every listing
+                    calm = len(tried) % QUICK_TRIES == 0
                     upd = {"status": "searching", "tried": json.dumps(tried), "current": None,
-                           "next_search": now + QUICK_RETRY, "note": f"download {bucket}: {msg}"[:200]}
+                           "next_search": now + (RETRY_DAYS * 86400 if calm else QUICK_RETRY),
+                           "note": (f"download {bucket}: {msg}" + (f"; next try in {RETRY_DAYS} days" if calm else ""))[:200]}
                 elif bucket == "complete" and row["format"] == "comic":
                     # comic archives go to Komga (file names rarely match the title well enough to
                     # spot them in the index), so a finished download is the success signal
@@ -312,7 +375,7 @@ def _search_once(cfg, row, now):
     releases = requests_.book_releases(cfg, provider, book_id, shelfmark_type(row["format"]))
     good, reasons = [], {}
     for r in releases:
-        ok, why = acceptable(r, row["title"], row["format"], tried)
+        ok, why = acceptable(r, row["title"], row["format"], tried, row["author"])
         if ok:
             good.append(r)
         else:

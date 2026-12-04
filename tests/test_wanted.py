@@ -51,3 +51,56 @@ def test_rank_prefers_seeders_then_format():
     assert sorted([a, b], key=lambda r: _rank(r, "audiobook"))[0]["format"] == "m4b"
     c = R("Dune", fmt="mp3", seeders=200)
     assert sorted([a, b, c], key=lambda r: _rank(r, "audiobook"))[0] is c
+
+
+# ── short, common titles (2026-12-04: "1984" pulled in 107 textbooks, albums and comics) ─────
+def E(title, size=2_000_000, seeders=5):
+    return R(title, fmt=None, size=size, seeders=seeders)
+
+
+def book(r, want, author, fmt="ebook"):
+    return acceptable(r, want, fmt, set(), author)[0]
+
+
+def test_short_title_needs_the_author_or_to_be_the_title():
+    yes = ["Nineteen Eighty-Four (1984) by George Orwell EPUB", "George Orwell - 1984 (Original) 1949"]
+    no = ["Booker H. Cold Plasma Waves 1984", "Berger M. Problems in Geometry 1984",
+          "Tadeusz Rojek - Polski savoir-vivre (1984)", "Topless Pictures Of Hot And Sexy Girls {Pack-75} [Spy1984]",
+          "Playboy USA - 30th Anniversary Issue - January 1984", "Van Halen - 1984 (1984) Mp3 [320] vtwin88cube"]
+    for t in yes:
+        assert book(E(t), "1984", "George Orwell"), t
+    for t in no:
+        assert not book(E(t), "1984", "George Orwell"), t
+
+
+def test_bare_title_listing_is_accepted():
+    assert book(E("Animal Farm [EPUB]"), "Animal Farm", "George Orwell")
+    assert book(E("Misery"), "Misery", "Stephen King")
+    assert not book(E("Brave New World Economy: Global Finance Threatens Our Future"), "Brave New World", "Aldous Huxley")
+    assert not book(E("Amanda Cook - Brave New World (2015)"), "Brave New World", "Aldous Huxley")
+    assert not book(E("Irwin J. Astrophysics. Decoding the Cosmos 2ed 2021"), "Cosmos", "Carl Sagan")
+
+
+def test_a_book_about_the_book_is_not_the_book():
+    assert not book(E("Ministry of Truth: A Biography of George Orwell's 1984 by Dorian Lynskey"), "1984", "George Orwell")
+
+
+def test_translations_and_other_media_are_rejected():
+    assert not book(E("George.Orwell.Fido.Nesti.1984.2021.German.Graphic.Novel"), "1984", "George Orwell")
+    assert not book(E("George Orwell - 1984 [Traduction de 2018].Epub"), "1984", "George Orwell")
+    assert not book(E("Iron Maiden - Brave New World (Sheet Music and Guitar Tab)"), "Brave New World", "Aldous Huxley")
+    assert not book(E("Animal Farm by George Orwell Narrated by Adam Buxton"), "Animal Farm", "George Orwell")
+
+
+def test_no_seeders_is_rejected():
+    assert not book(E("Animal Farm by George Orwell EPUB", seeders=0), "Animal Farm", "George Orwell")
+    direct = {"title": "Animal Farm by George Orwell", "format": "epub", "size_bytes": 2_000_000,
+              "source_id": "aa", "seeders": None, "protocol": "http"}
+    assert book(direct, "Animal Farm", "George Orwell")
+
+
+def test_first_author_of_several_and_comic_series_prefix():
+    assert book(E("The Silmarillion - J.R.R. Tolkien epub"), "The Silmarillion",
+                "J. R. R. Tolkien; Christopher Tolkien; Ted Nasmith")
+    comic = R("Avatar - The Last Airbender - The Bounty Hunter and the Tea Brewer [CBZ] EN", fmt="cbz", size=80_000_000)
+    assert book(comic, "The Bounty Hunter and the Tea Brewer", "Faith Erin Hicks", fmt="comic")

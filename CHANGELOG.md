@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.20 — 2026-12-04
+
+- **Fixed: wanted books grabbing the wrong torrents.** A wanted book with a short or common title ("1984", "Cosmos", "Brave New World") matched any listing with those words in it, so Omnarr kept trying textbooks, albums and comics, and the failed ones filled up your download client. A listing now has to name the author or be just the title. Translations, audiobooks and films are skipped when you asked for an ebook, and so are torrents with no seeders.
+- After three failed downloads in a row, a wanted book waits three days before trying again instead of moving straight on to the next listing.
+
 ## 1.0.19 — 2026-12-01
 
 - **Fixed: spaces vanishing in the search bar.** If you paused for a moment right after typing a space, the search box could delete it. Omnarr no longer rewrites the box while you're typing.
