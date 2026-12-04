@@ -82,6 +82,15 @@ def _artists(it):
     return [n for n in names if n][:1]
 
 
+PLACEHOLDER_ALBUMS = {"", "unknown album", "unknown", "untitled", "no album", "[unknown album]", "<unknown>"}
+
+
+def _real_album(name):
+    """A track's album tag names a real album: not empty and not a recorder's placeholder
+    ("Unknown Album", which rekordbox writes into its recordings)."""
+    return (name or "").strip().lower() not in PLACEHOLDER_ALBUMS
+
+
 def _music(c, uid, v, base):
     """One music library -> units of kind "music".
 
@@ -112,7 +121,7 @@ def _music(c, uid, v, base):
     for al in albums:
         album_ids.add(al["Id"])
         ts = by_album.get(al["Id"], [])
-        if any(tr.get("Album") for tr in ts):          # a real (tagged) album
+        if any(_real_album(tr.get("Album")) for tr in ts):   # a real (tagged) album
             units.append(unit(al, "album", {"tracks": len(ts)}))
         else:                                          # a folder of untagged recordings
             img = al["Id"] if (al.get("ImageTags") or {}).get("Primary") else None

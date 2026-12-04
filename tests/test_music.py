@@ -48,6 +48,16 @@ def test_tagged_albums_and_untagged_recordings():
     assert all(u.kind == "music" and u.library == "Music" for u in units)
 
 
+def test_recorder_placeholder_tags_are_not_an_album():
+    """rekordbox recordings carry Artist "SAMSANG" and Album "Unknown Album": still mixes."""
+    albums = [{"Id": "F1", "Name": "sets", "ImageTags": {}}]
+    tracks = [tr("m1", "2026-12-03 MTTH", "F1", secs=3922),
+              tr("m2", "REC-2026-11-30", "F1", "Unknown Album", "SAMSANG", secs=2560)]
+    units = {u.source_id: u for u in jellyfin._music(FakeJF(albums, tracks), "u", {"Id": "lib", "Name": "Music"}, "")}
+    assert set(units) == {"m1", "m2"} and all(u.format == "mix" for u in units.values())
+    assert units["m2"].authors == ["SAMSANG"] and units["m2"].duration == 2560
+
+
 def test_browser_playable_files_stream_as_is_others_are_transcoded():
     def item(container, codec="mp3"):
         return {"Id": "x", "MediaSources": [{"Container": container, "MediaStreams": [{"Type": "Audio", "Codec": codec}]}]}

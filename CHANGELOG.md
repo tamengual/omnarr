@@ -1,10 +1,15 @@
 # Changelog
 
-## 1.0.21 — 2026-12-04
+## 1.1.0 — 2026-12-04
 
 - **Music.** Omnarr now shows the music libraries from Jellyfin. Tagged albums play as one item, with their tracks as chapters. Untagged recordings, such as DJ sets, each appear as their own "mix". Everything plays in the built-in audio player, and each person resumes from their own place.
 - Music is a per-account switch ("Music" under account permissions). It's off by default and always on for admins. Without it, music doesn't appear in search, home rows or work pages.
 - Files a browser can't play directly (AIFF, ALAC) are converted on the fly.
+- Recordings tagged with a placeholder album (rekordbox writes "Unknown Album") are each their own mix, credited to the artist they name, rather than being lumped together as one album.
+
+## 1.0.21 — 2026-12-04
+
+- Early build of the music feature, released before 1.1.0. Use 1.1.0.
 
 ## 1.0.20 — 2026-12-04
 
