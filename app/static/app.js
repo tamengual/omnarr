@@ -12,14 +12,17 @@ const FORMAT = {
   series: ["Watch", "Jellyfin"],
   comic: ["Read", "Komga"],
   game: ["Play / open in RomM", "RomM"],
+  music: ["Listen", "Jellyfin"],
+  album: ["Listen", "Jellyfin"],
+  mix: ["Listen", "Jellyfin"],
   scene: ["Watch in Stash", "Stash"],
 };
-const BADGE = { ebook: "Ebook", audiobook: "Audio", readalong: "Read-along", movie: "Movie", series: "TV", comic: "Comic", game: "Game", scene: "Scene" };
-const KINDS = [["", "All"], ["book", "Books"], ["movie", "Movies"], ["show", "TV"], ["comic", "Comics"], ["game", "Games"]];
+const BADGE = { ebook: "Ebook", audiobook: "Audio", readalong: "Read-along", movie: "Movie", series: "TV", comic: "Comic", game: "Game", music: "Music", album: "Album", mix: "Mix", scene: "Scene" };
+const KINDS = [["", "All"], ["book", "Books"], ["movie", "Movies"], ["show", "TV"], ["comic", "Comics"], ["game", "Games"], ["music", "Music"]];
 const STATUS = { unread: "Not started", in_progress: "In progress", finished: "Finished" };
 const AVAILABILITY = { in_library: "In library", partial: "Partial", coming: "On its way" };
 const SOURCE = { calibre: "Calibre", abs: "Audiobookshelf", storyteller: "Storyteller", jellyfin: "Jellyfin", komga: "Komga", romm: "RomM", stash: "Stash" };
-const HAS = { ebook: "Read", audiobook: "Listen", readalong: "Read along", movie: "Movie", series: "TV", comic: "Comic", game: "Play" };
+const HAS = { ebook: "Read", audiobook: "Listen", readalong: "Read along", movie: "Movie", series: "TV", comic: "Comic", game: "Play", music: "Music", album: "Album", mix: "Mix" };
 const TEXT_PARAMS = ["author", "narrator", "series", "universe", "year_min", "year_max", "dur_min", "dur_max", "rating_min", "added_days"];
 const BOOL_PARAMS = ["in_series", "linked", "hidden"];
 const LIST_PARAMS = ["kind", "status", "has", "genre", "library", "source", "format", "availability"];
@@ -27,6 +30,7 @@ const PAGE = 60;
 const HOME_ROWS = [
   { title: "Continue", note: "Pick up where you left off", params: { status: "in_progress", sort: "recent", order: "desc" } },
   { title: "Recently added", note: "Fresh arrivals across every app", params: { sort: "added", order: "desc" } },
+  { title: "Music", note: "Albums and mixes", params: { kind: "music", sort: "added", order: "desc" } },
   { title: "On its way", note: "Movies and shows coming to your library", params: { kind: "movie,show", availability: "coming", sort: "added", order: "desc" } },
   { title: "Read-alongs", note: "Words and narration, perfectly in sync", params: { has: "readalong", sort: "added", order: "desc" } },
   { title: "Movies & TV", note: "Your screen library", params: { kind: "movie,show", sort: "added", order: "desc" } },
@@ -56,6 +60,8 @@ let currentUser = null;
 let permissions = {};
 let manualPick = true;                  // "Choose a copy myself" lists Shelfmark releases: only with Shelfmark
 const isAdmin = () => currentUser?.role === "admin";
+const canMusic = () => isAdmin() || permissions.can_music === true;
+const musicFilter = (value) => ["music", "album", "mix"].includes(value);
 const canRequest = () => isAdmin() || permissions.can_request === true;
 const canSubmitRequest = () => canRequest() || permissions.can_ask === true;
 const requestLabel = (label = "Request") => canRequest() ? label : "Ask for it";
@@ -83,6 +89,7 @@ function isPrivateWork(work) {
 }
 
 function allowedWork(work) {
+  if (work.kind === "music" && !canMusic()) return false;
   return privateMode ? privateUnlocked() && isPrivateWork(work) : !isPrivateWork(work);
 }
 
@@ -502,6 +509,16 @@ function clearAll() {
 }
 
 function syncControls() {
+  // A new login may have lost music access; don't retain its hidden filters.
+  if (!canMusic()) {
+    for (const state of [params, publicState]) {
+      for (const key of ["kind", "has", "format"]) {
+        const values = (state.get(key) || "").split(",").filter((value) => value && !musicFilter(value));
+        if (values.length) state.set(key, values.join(",")); else state.delete(key);
+      }
+    }
+    writeHistory(true);
+  }
   // Don't overwrite what's being typed: the URL keeps the trimmed query, so rewriting the
   // box would eat a space typed just before the 180 ms debounce fired.
   const q = params.get("q") || "";
@@ -615,9 +632,9 @@ function renderChips(element, key, counts, labels = {}) {
 
 function renderKinds(facets = kindFacets) {
   kindFacets = facets;
-  const kinds = privateMode ? [["", "Private collection"]] : KINDS;
+  const kinds = privateMode ? [["", "Private collection"]] : KINDS.filter(([kind]) => kind !== "music" || canMusic());
   const selected = (params.get("kind") || "").split(",").filter(Boolean);
-  const total = Object.entries(facets.kind || {}).reduce((sum, [kind, value]) => sum + (!privateMode && kind === "scene" ? 0 : Number(value || 0)), 0);
+  const total = Object.entries(facets.kind || {}).reduce((sum, [kind, value]) => sum + ((!privateMode && kind === "scene") || (kind === "music" && !canMusic()) ? 0 : Number(value || 0)), 0);
   $("#kinds").innerHTML = kinds.map(([value, label]) => {
     const active = !params.has("view") && (value ? selected.length === 1 && selected[0] === value : selected.length === 0);
     const count = value ? facets.kind?.[value] || 0 : total;
@@ -636,7 +653,7 @@ function renderKinds(facets = kindFacets) {
 
 function renderHas(facets = {}) {
   const selected = (params.get("has") || "").split(",").filter(Boolean);
-  $("#has").innerHTML = Object.entries(privateMode ? { scene: "Watch" } : HAS).map(([value, label]) => {
+  $("#has").innerHTML = Object.entries(privateMode ? { scene: "Watch" } : HAS).filter(([value]) => !musicFilter(value) || canMusic()).map(([value, label]) => {
     const active = selected.includes(value);
     return `<button class="chip format-chip f-${value}${active ? " on" : ""}" type="button" data-v="${value}" aria-pressed="${active}"><span>${label}</span><span class="chip-count">${Number(facets.formats?.[value] || 0).toLocaleString()}</span></button>`;
   }).join("");
@@ -678,7 +695,7 @@ function renderFacets(facets = {}) {
 function filterLabel(key, value) {
   const labels = {
     q: `Search: “${value}”`, kind: KINDS.find(([id]) => id === value)?.[1] || value,
-    status: STATUS[value] || value, availability: AVAILABILITY[value] || value, has: HAS[value] || value, genre: value, library: value,
+    status: STATUS[value] || value, availability: AVAILABILITY[value] || value, has: HAS[value] || value, format: BADGE[value] || value, genre: value, library: value,
     source: SOURCE[value] || value, author: `${privateMode ? "Performer" : "Author / company"}: ${value}`, narrator: `Narrator: ${value}`,
     series: `Series: ${value}`, universe: `Universe: ${value}`, year_min: `From ${value}`, year_max: `To ${value}`,
     dur_min: `${value}+ hours`, dur_max: `Up to ${value} hours`, rating_min: `${value}+ rating`,
@@ -703,7 +720,23 @@ function renderActiveFilters() {
   $("#filter-total").textContent = active.length;
 }
 
+function musicInfo(work) {
+  const edition = work.editions?.find((item) => !item.hidden && item.source === "jellyfin");
+  const format = edition?.format || work.formats?.find((value) => ["album", "mix"].includes(value)) || work.format;
+  const tracks = Number(edition?.extra?.tracks ?? work.extra?.tracks);
+  return {
+    label: BADGE[format] || "Music",
+    tracks: Number.isFinite(tracks) && tracks > 0 ? `${tracks} ${tracks === 1 ? "track" : "tracks"}` : "",
+    duration: hours(work.duration || edition?.duration),
+    format,
+  };
+}
+
 function workSubtitle(work) {
+  if (work.kind === "music") {
+    const info = musicInfo(work);
+    return [work.authors?.join(", "), info.label, info.format === "album" ? info.tracks : info.duration].filter(Boolean).join(" · ");
+  }
   if (["game", "scene"].includes(work.kind)) return [work.authors?.join(", "), work.libraries?.join(", ") || work.library, work.year].filter(Boolean).join(" · ");
   if (["book", "comic"].includes(work.kind)) {
     return [work.authors?.[0], work.series ? `${work.series}${work.series_index != null ? ` #${Number(work.series_index)}` : ""}` : ""].filter(Boolean).join(" · ");
@@ -717,7 +750,7 @@ function card(work, options = {}) {
   const author = work.authors?.[0] || (work.kind === "show" ? "Television" : work.kind || "Omnarr");
   const formats = (work.formats || []).slice(0, 3);
   const moreFormats = Math.max(0, (work.formats || []).length - formats.length);
-  return `<button class="card${work.kind === "game" ? " game-card" : ""}${options.mini ? " mini-card" : ""}${options.current ? " current-work" : ""}" type="button" data-id="${esc(work.id)}"${options.current ? ' aria-current="true"' : ""} aria-label="Open ${esc(work.title)}">
+  return `<button class="card${work.kind === "game" ? " game-card" : work.kind === "music" ? " music-card" : ""}${options.mini ? " mini-card" : ""}${options.current ? " current-work" : ""}" type="button" data-id="${esc(work.id)}"${options.current ? ' aria-current="true"' : ""} aria-label="Open ${esc(work.title)}">
     <span class="cover-shell">
       <span class="cover-placeholder"><span class="placeholder-title">${esc(work.title)}</span><span class="placeholder-author">${esc(author)}</span></span>
       ${work.cover ? `<img class="cover-image" loading="lazy" src="api/cover/${encodeURIComponent(work.cover)}" alt="">` : ""}
@@ -753,13 +786,14 @@ function applyHomePreset(index) {
 
 async function runHome() {
   const sequence = ++runSequence;
+  const rows = HOME_ROWS.filter((row) => row.params.kind !== "music" || canMusic());
   stopSuggestions();
   clearRequestSearch();
   $("#home-view").hidden = false;
   $("#results-view").hidden = true;
-  $("#home-rows").innerHTML = HOME_ROWS.filter((row) => !row.optional).map((row) => `<section class="media-row"><div class="row-heading"><div><h2>${esc(row.title)}</h2><p>${esc(row.note)}</p></div></div><div class="rail">${skeletons(7)}</div></section>`).join("");
+  $("#home-rows").innerHTML = rows.filter((row) => !row.optional).map((row) => `<section class="media-row"><div class="row-heading"><div><h2>${esc(row.title)}</h2><p>${esc(row.note)}</p></div></div><div class="rail">${skeletons(7)}</div></section>`).join("");
   try {
-    const results = await Promise.all(HOME_ROWS.map((row) => {
+    const results = await Promise.all(rows.map((row) => {
       const query = scopedQuery(row.params);
       query.set("limit", "18");
       query.set("offset", "0");
@@ -768,11 +802,11 @@ async function runHome() {
     if (sequence !== runSequence) return;
     renderFacets(results[1]?.facets || results[0]?.facets || {});
     $("#home-rows").innerHTML = results.map((result, index) => {
-      const row = HOME_ROWS[index];
+      const row = rows[index];
       const items = (result.items || []).filter(allowedWork);
       if (row.optional && !items.length) return "";
       const contents = items.length ? items.map((work) => card(work)).join("") : '<div class="row-empty">Nothing here yet.</div>';
-      return `<section class="media-row"><div class="row-heading"><div><h2>${esc(row.title)}</h2><p>${esc(row.note)}</p></div>${result.total ? `<button class="row-link" type="button" data-home="${index}">View all <span aria-hidden="true">→</span></button>` : ""}</div><div class="rail">${contents}</div></section>`;
+      return `<section class="media-row"><div class="row-heading"><div><h2>${esc(row.title)}</h2><p>${esc(row.note)}</p></div>${result.total ? `<button class="row-link" type="button" data-home="${HOME_ROWS.indexOf(row)}">View all <span aria-hidden="true">→</span></button>` : ""}</div><div class="rail">${contents}</div></section>`;
     }).join("");
     bindCards($("#home-rows"));
     $$("[data-home]", $("#home-rows")).forEach((button) => button.addEventListener("click", () => applyHomePreset(Number(button.dataset.home))));
@@ -1200,6 +1234,7 @@ const ACCOUNT_PERMISSIONS = [
   ["can_ask", "Can ask for things (needs approval)", "Their requests wait in Activity → Requests until an admin approves them"],
   ["can_download", "Can save files to their device", "Save original library files to their device"],
   ["can_upload", "Can upload files", "Add ebooks, comics, and audiobooks to configured folders"],
+  ["can_music", "Music", "See and play the music library"],
   ["adult_allowed", "Private section", "They set their own PIN"],
 ];
 
@@ -1207,7 +1242,7 @@ function permissionEditor(prefix, account = {}, presets = false) {
   return `${presets ? '<div class="connection-actions permission-presets"><button type="button" class="secondary-button" data-preset="family">Family</button><button type="button" class="secondary-button" data-preset="friend">Friend (asks first)</button><button type="button" class="secondary-button" data-preset="guest">Guest (view &amp; play only)</button></div>' : ""}
     <label class="field">Role<select name="role"><option value="member"${account.role !== "admin" ? " selected" : ""}>Member</option><option value="admin"${account.role === "admin" ? " selected" : ""}>Admin</option></select></label>
     <div class="permission-switches">${ACCOUNT_PERMISSIONS.map(([key, label, help]) => `<div><label class="check" for="${prefix}-${key}"><input id="${prefix}-${key}" name="${key}" type="checkbox" role="switch" aria-describedby="${prefix}-${key}-help"${account[key] ? " checked" : ""}><span>${label}</span></label><p id="${prefix}-${key}-help" class="hint">${help}</p></div>`).join("")}</div>
-    <p class="hint admin-permissions-help"${account.role === "admin" ? "" : " hidden"}>Admins can request, save, and upload. Private access keeps its per-person setting.</p>`;
+    <p class="hint admin-permissions-help"${account.role === "admin" ? "" : " hidden"}>Admins can request, save, upload, and access Music. Private access keeps its per-person setting.</p>`;
 }
 
 function syncPermissionEditor(root) {
@@ -1230,7 +1265,7 @@ function bindPermissionEditor(root) {
   $('[name="can_request"]', root).addEventListener("change", () => syncPermissionEditor(root));
   $$("[data-preset]", root).forEach((button) => button.addEventListener("click", () => {
     $('[name="role"]', root).value = "member";
-    ACCOUNT_PERMISSIONS.forEach(([key]) => { $(`[name="${key}"]`, root).checked = (key === "can_request" && button.dataset.preset === "family") || (key === "can_ask" && button.dataset.preset === "friend"); });
+    ACCOUNT_PERMISSIONS.forEach(([key]) => { $(`[name="${key}"]`, root).checked = (["can_request", "can_music"].includes(key) && button.dataset.preset === "family") || (key === "can_ask" && button.dataset.preset === "friend"); });
     syncPermissionEditor(root);
   }));
   syncPermissionEditor(root);
@@ -2602,6 +2637,7 @@ function playbackActions(work) {
     return `<button type="button" class="primary-button live-button" data-read="${esc(key)}" data-read-source="${esc(source)}" data-read-continuing="${continuing}" aria-label="${esc(label + source + " — " + work.title)}">${label}${esc(source)}</button>`;
   }).join("");
   return (work.editions || []).filter((edition) => !edition.hidden && edition.source_id).map((edition) => {
+    if (work.kind === "music" && edition.source === "jellyfin") return playButton("audio", "music:" + edition.source_id, work.progress > 0 && work.progress < 0.97 ? "Continue" : "Play", work.title);
     if (work.kind === "movie" && edition.source === "jellyfin") return playButton("video", edition.source_id, "Play", work.title);
     if (work.kind === "movie" && edition.source === "plex") return playButton("video", `plex:${edition.source_id}`, "Play", work.title);
     if (work.kind === "book" && edition.source === "abs") return playButton("audio", edition.source_id, "Listen here", work.title);
@@ -2853,15 +2889,16 @@ async function openWork(id) {
     if (signal.aborted || !detail.open || epoch !== viewEpoch) return;
     if (wasPrivate && !privateUnlocked()) { leavePrivate("Private collection locked."); return; }
     if (!work || !allowedWork(work)) throw new Error("This work is not available in this section.");
-    const requests = wasPrivate ? null : api(`api/work/${encodeURIComponent(id)}/requests`, { signal }).then((data) => { manualPick = data.manual_pick !== false; return { data }; }, (error) => ({ error }));
-    const meta = [
+    const music = work.kind === "music" ? musicInfo(work) : null;
+    const requests = wasPrivate || music ? null : api(`api/work/${encodeURIComponent(id)}/requests`, { signal }).then((data) => { manualPick = data.manual_pick !== false; return { data }; }, (error) => ({ error }));
+    const meta = (music ? [work.authors?.join(", "), work.year, music.label, music.tracks, music.duration] : [
       work.authors?.length ? `${work.kind === "scene" ? "Performers: " : work.kind === "game" ? "Companies: " : ""}${work.authors.join(", ")}` : "",
       ["game", "scene"].includes(work.kind) && work.libraries?.length ? `${work.kind === "game" ? "Platform" : "Studio"}: ${work.libraries.join(", ")}` : "",
       work.year,
       hours(work.duration),
       work.rating ? `★ ${Number(work.rating).toFixed(1)}` : "",
       work.series ? `${work.series}${work.series_index != null ? ` #${Number(work.series_index)}` : ""}` : "",
-    ].filter(Boolean);
+    ]).filter(Boolean);
     const allVisibleEditions = (work.editions || []).filter((edition) => !edition.hidden);
     const visibleEditions = allVisibleEditions.filter((edition) => safeUrl(edition.url));
     const actions = visibleEditions.map((edition) => {
@@ -2879,24 +2916,24 @@ async function openWork(id) {
       .map((edition) => `<button class="unlinked-split" type="button" data-split="${esc(edition.key)}">Not this book? <span>${esc(BADGE[edition.format] || edition.format || edition.source)}</span></button>`).join("") : "";
     const genres = (work.genres || []).map((genre) => `<button class="detail-tag" type="button" data-genre="${esc(genre)}">${esc(genre)}</button>`).join("");
     const tags = (work.tags || []).filter((tag) => !(work.genres || []).includes(tag)).slice(0, 8).map((tag) => `<span class="detail-tag passive">${esc(tag)}</span>`).join("");
-    const narrators = work.narrators?.length ? `<p class="narrators">Narrated by <strong>${esc(work.narrators.join(", "))}</strong></p>` : "";
+    const narrators = !music && work.narrators?.length ? `<p class="narrators">Narrated by <strong>${esc(work.narrators.join(", "))}</strong></p>` : "";
     const universeTitle = work.universe ? `Part of the ${work.universe}` : "Universe reading order";
 
     $("#detail-body").innerHTML = `<button class="dialog-close icon-button" type="button" aria-label="Close details"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
-      <article class="detail-view${work.kind === "game" ? " game-detail" : ""}">
+      <article class="detail-view${work.kind === "game" ? " game-detail" : music ? " music-detail" : ""}">
         <div class="detail-lead">
           <div class="detail-cover"><span class="cover-placeholder"><span class="placeholder-title">${esc(work.title)}</span><span class="placeholder-author">${esc(work.authors?.[0] || work.kind)}</span></span>${work.cover ? `<img class="cover-image" src="api/cover/${encodeURIComponent(work.cover)}" alt="Cover of ${esc(work.title)}">` : ""}</div>
-          <div class="detail-intro"><div class="eyebrow">${esc(work.kind || "Work")}${work.universe ? ` · ${esc(work.universe)}` : ""}</div><h2>${esc(work.title)}</h2><div class="detail-meta">${meta.map((item) => `<span>${esc(item)}</span>`).join("")}</div>${narrators}<div class="detail-tags">${genres}${tags}</div><div class="detail-playback">${playbackActions(work)}</div><p class="live-header hint" data-live-header role="status"></p></div>
+          <div class="detail-intro"><div class="eyebrow">${esc(music ? "Music" : work.kind || "Work")}${!music && work.universe ? ` · ${esc(work.universe)}` : ""}</div><h2>${esc(work.title)}</h2><div class="detail-meta">${meta.map((item) => `<span>${esc(item)}</span>`).join("")}</div>${narrators}<div class="detail-tags">${genres}${tags}</div><div class="detail-playback">${playbackActions(work)}</div><p class="live-header hint" data-live-header role="status"></p></div>
         </div>
         <div class="detail-content">
           ${!wasPrivate && ["show", "movie", "book"].includes(work.kind) ? '<section class="detail-section live-section" aria-label="Live library details"><p class="live-action-message hint" role="status" aria-live="polite" aria-atomic="true"></p><div data-live-content aria-busy="true">' + liveSkeleton() + '</div></section>' : ""}
           <section class="detail-section actions-section"><div class="section-title"><h3>Open in</h3><span>${visibleEditions.length}</span></div><div class="edition-grid">${actions || '<p class="hint">No app links are configured for this work.</p>'}</div>${unlinkedSplits ? `<div class="unlinked-splits">${unlinkedSplits}</div>` : ""}</section>
           ${downloadSection(work)}
           ${work.description ? `<section class="detail-section"><div class="section-title"><h3>About</h3></div><div class="description">${esc(work.description)}</div></section>` : ""}
-          ${miniSection(work.series ? `More in ${work.series}` : "Series", work.series_works, work.id, "series-section")}
-          ${miniSection(universeTitle, work.universe_works, work.id, "universe-section")}
-          ${miniSection(work.kind === "book" ? "On screen" : "Based on", work.related, work.id, "related-section")}
-          ${wasPrivate ? "" : '<section class="detail-section request-section"><div class="section-title"><h3>Get more</h3></div><p class="hint" data-request-status aria-live="polite" aria-atomic="true">Finding request options…</p><div data-request-content></div></section>'}
+          ${music ? "" : miniSection(work.series ? `More in ${work.series}` : "Series", work.series_works, work.id, "series-section")}
+          ${music ? "" : miniSection(universeTitle, work.universe_works, work.id, "universe-section")}
+          ${music ? "" : miniSection(work.kind === "book" ? "On screen" : "Based on", work.related, work.id, "related-section")}
+          ${wasPrivate || music ? "" : '<section class="detail-section request-section"><div class="section-title"><h3>Get more</h3></div><p class="hint" data-request-status aria-live="polite" aria-atomic="true">Finding request options…</p><div data-request-content></div></section>'}
         </div>
       </article>`;
     bindCards($("#detail-body"));

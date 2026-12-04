@@ -331,7 +331,8 @@ async def api_accounts_create(request: Request):
                               can_request=bool(body.get("can_request", True)),
                               can_download=bool(body.get("can_download", False)),
                               can_upload=bool(body.get("can_upload", False)),
-                              can_ask=bool(body.get("can_ask", False)))
+                              can_ask=bool(body.get("can_ask", False)),
+                              can_music=bool(body.get("can_music", False)))
         acct = accounts.public(accounts.get(con, aid))
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -787,12 +788,14 @@ def api_search(request: Request):
     if not os.path.exists(INDEX):
         raise HTTPException(503, "Index is still being built")
     sess = _session(request)
-    return search.search(INDEX, dict(request.query_params), _adult_ok(sess), account_id=sess["account"]["id"])
+    return search.search(INDEX, dict(request.query_params), _adult_ok(sess), account_id=sess["account"]["id"],
+                         music_ok=accounts.allowed(sess["account"], "can_music"))
 
 
 @app.get("/api/work/{wid}")
 def api_work(wid: str, request: Request):
-    w = search.work(INDEX, wid, _adult_ok(_session(request)), account_id=(_account(request) or {}).get('id'))
+    w = search.work(INDEX, wid, _adult_ok(_session(request)), account_id=(_account(request) or {}).get('id'),
+                    music_ok=accounts.allowed(_account(request), 'can_music'))
     if not w:
         raise HTTPException(404, "Not found")
     return w
@@ -1117,7 +1120,8 @@ def api_suggestions(request: Request, refresh: int = 0):
 def api_work_requests(wid: str, request: Request):
     """What can be requested from this item: missing book formats, plus everything related to it
     (same franchise/series, adaptations, what it was based on), matched to the library."""
-    w = search.work(INDEX, wid, _adult_ok(_session(request)), account_id=(_account(request) or {}).get('id'))
+    w = search.work(INDEX, wid, _adult_ok(_session(request)), account_id=(_account(request) or {}).get('id'),
+                    music_ok=accounts.allowed(_account(request), 'can_music'))
     if not w:
         raise HTTPException(404, "Not found")
     books_ok, screens_ok, games_ok = _can_request_books(), _can_request_screens(), _can_request_games()
@@ -1221,7 +1225,8 @@ async def api_request_screen(request: Request):
 def api_work_live(wid: str, request: Request):
     """Fresh detail from the owning apps: episodes/seasons (TV), file + queue (movies),
     per-app reading positions + chapters (books)."""
-    w = search.work(INDEX, wid, _adult_ok(_session(request)), account_id=(_account(request) or {}).get('id'))
+    w = search.work(INDEX, wid, _adult_ok(_session(request)), account_id=(_account(request) or {}).get('id'),
+                    music_ok=accounts.allowed(_account(request), 'can_music'))
     if not w:
         raise HTTPException(404, "Not found")
     try:
@@ -1342,8 +1347,24 @@ def api_play_video(item_id: str, request: Request):
 
 
 @app.get("/api/play/audio/{item_id}")
-def api_play_audio(item_id: str):
-    """Audiobookshelf library item id -> {tracks (through our proxy), chapters, resume}."""
+def api_play_audio(item_id: str, request: Request):
+    """Audiobookshelf library item id, or "music:<Jellyfin album or track id>" -> {tracks (through
+    our proxy), chapters, resume}."""
+    if item_id.startswith("music:"):
+        if not cfg.source("jellyfin") or not accounts.allowed(_account(request), "can_music"):
+            raise HTTPException(404, "Not found")
+        try:
+            info = play.music_info(cfg, item_id[6:], live._jf_user(cfg, owner=True))
+        except Exception as e:
+            raise HTTPException(502, f"Jellyfin: {type(e).__name__}: {e}")
+        if not info:
+            raise HTTPException(404, "Not found")
+        info["resume"], _ = playstate.get(STATE, identity.account_id.get(), "music", item_id[6:])
+        if info["resume"] and info["duration"] and info["resume"] > info["duration"] - 30:
+            info["resume"] = 0                             # finished last time: start again
+        _play_labels[item_id] = info["title"]
+        info.update(progress_sync=True, app_sync=False)
+        return info
     info = play.audio_info(cfg, item_id) if cfg.source("abs") else None
     if not info:
         raise HTTPException(404, "Not found")
@@ -1378,8 +1399,13 @@ async def api_play_progress(request: Request):
             if _owner_identity(_session(request)):
                 ok = await asyncio.to_thread(_stash_progress, sid, pos, bool(b.get("finished")))
             return {"ok": ok}
+        if b.get("source") == "music":                   # kept in Omnarr only
+            mid = str(b.get("item_id") or "").removeprefix("music:")
+            playstate.record(STATE, identity.account_id.get(), "music", mid, pos, dur, bool(b.get("finished")),
+                             label=_play_labels.get(f"music:{mid}"))
+            return {"ok": True}
         if b.get("source") not in ("jellyfin", "abs"):
-            raise HTTPException(400, "source must be jellyfin, abs, plex or stash")
+            raise HTTPException(400, "source must be jellyfin, abs, music, plex or stash")
         # always kept in Omnarr (so a single Omnarr account is enough)…
         playstate.record(STATE, identity.account_id.get(), b["source"], b["item_id"], pos, dur,
                          bool(b.get("finished")), parent_id=_episode_series.get(b["item_id"]),

@@ -1,4 +1,4 @@
-"""In-app playback: video from Jellyfin, audiobooks from Audiobookshelf, streamed THROUGH
+"""In-app playback: video and music from Jellyfin, audiobooks from Audiobookshelf, streamed THROUGH
 Omnarr so app credentials never reach the browser. Progress is written back to the
 owning app (Jellyfin user data / ABS media progress) — BookBridge then carries audiobook
 positions on to the Kobo and Storyteller exactly as if Prologue had been used.
@@ -161,6 +161,57 @@ def rewrite_playlist(text, base="", prefix="/api/stream/jf"):
             line = re.sub(r'URI="([^"]+)"', lambda m: 'URI="' + ((proxy + _strip_key(m.group(1))) if m.group(1).startswith("/") else _strip_key(m.group(1))) + '"', line)
         out.append(line)
     return "\n".join(out) + "\n"
+
+
+# ── music (Jellyfin) ─────────────────────────────────────────────────────────
+# containers every current browser plays as-is; anything else (AIFF, ALAC, WMA...) is
+# transcoded by Jellyfin to 320k MP3
+BROWSER_AUDIO = {"mp3": "audio/mpeg", "aac": "audio/aac", "m4a": "audio/mp4", "mp4": "audio/mp4",
+                 "flac": "audio/flac", "wav": "audio/wav", "ogg": "audio/ogg", "oga": "audio/ogg",
+                 "opus": "audio/ogg", "webm": "audio/webm", "webma": "audio/webm"}
+
+
+def _music_track_url(tr):
+    ms = (tr.get("MediaSources") or [{}])[0]
+    container = (ms.get("Container") or tr.get("Container") or "").lower().split(",")[0]
+    codec = next((s.get("Codec") or "" for s in ms.get("MediaStreams") or [] if s.get("Type") == "Audio"), "").lower()
+    if container in BROWSER_AUDIO and codec != "alac":
+        return f"api/stream/jf/Audio/{tr['Id']}/stream?static=true", BROWSER_AUDIO[container]
+    return f"api/stream/jf/Audio/{tr['Id']}/stream.mp3?audioCodec=mp3&audioBitRate=320000", "audio/mpeg"
+
+
+def music_info(cfg, item_id, user_id):
+    """A Jellyfin album (all its tracks, in order, as chapters) or a single recording (a DJ set)
+    -> the audio player's {tracks, chapters}. Progress is kept in Omnarr only (source "music")."""
+    with httpx.Client(base_url=_jf_base(cfg), headers=_jf_headers(cfg), timeout=60) as c:
+        it = c.get(f"/Users/{user_id}/Items/{item_id}", params={"Fields": "MediaSources"})
+        if it.status_code != 200:
+            return None
+        it = it.json()
+        if it.get("Type") == "MusicAlbum":
+            ts = c.get(f"/Users/{user_id}/Items", params={
+                "ParentId": item_id, "IncludeItemTypes": "Audio", "Recursive": "true",
+                "SortBy": "ParentIndexNumber,IndexNumber,SortName", "Fields": "MediaSources"}).json().get("Items", [])
+        elif it.get("Type") == "Audio":
+            ts = [it]
+        else:
+            return None
+    tracks, chapters, offset = [], [], 0.0
+    for tr in ts:
+        d = (tr.get("RunTimeTicks") or 0) / 1e7
+        url, mime = _music_track_url(tr)
+        tracks.append({"url": url, "duration": d, "offset": offset, "mime": mime})
+        chapters.append({"title": tr.get("Name") or "", "start": offset, "end": offset + d})
+        offset += d
+    if (it.get("ImageTags") or {}).get("Primary"):
+        cover = f"api/cover/jellyfin:{item_id}"
+    elif it.get("AlbumId") and it.get("AlbumPrimaryImageTag"):
+        cover = f"api/cover/jellyfin:{it['AlbumId']}"
+    else:
+        cover = ""
+    return {"type": "audio", "source": "music", "item_id": f"music:{item_id}", "title": it.get("Name") or "",
+            "duration": offset, "tracks": tracks, "chapters": chapters if len(tracks) > 1 else [],
+            "resume": 0, "cover": cover}
 
 
 # ── Audiobookshelf ───────────────────────────────────────────────────────────

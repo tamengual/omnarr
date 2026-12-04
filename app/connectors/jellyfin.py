@@ -1,4 +1,5 @@
-"""Jellyfin (HTTP API, GET only). Movies and series, per library, with watched state."""
+"""Jellyfin (HTTP API, GET only). Movies and series, per library, with watched state; music
+from music libraries (albums, and untagged recordings such as DJ sets as items of their own)."""
 import httpx
 
 from .base import Unit
@@ -28,6 +29,9 @@ def read(cfg):
         uid = user["Id"]
         views = c.get(f"/Users/{uid}/Views").json().get("Items", [])
         for v in views:
+            if v.get("CollectionType") == "music":
+                units += _music(c, uid, v, base)
+                continue
             if v.get("CollectionType") not in (None, "movies", "tvshows", "mixed", "homevideos"):
                 continue
             items = c.get(f"/Users/{uid}/Items", params={
@@ -65,6 +69,57 @@ def read(cfg):
                            "official_rating": it.get("OfficialRating") or "",
                            "episodes": it.get("RecursiveItemCount") if not is_movie else None},
                 ))
+    return units
+
+
+MUSIC_FIELDS = "Genres,DateCreated,Overview,ProductionYear,Path,Tags"
+
+
+def _artists(it):
+    """The first credited artist: album artist, else track artist."""
+    names = ([it["AlbumArtist"]] if it.get("AlbumArtist") else []) + list(it.get("Artists") or []) \
+        + [a.get("Name") for a in it.get("AlbumArtists") or []]
+    return [n for n in names if n][:1]
+
+
+def _music(c, uid, v, base):
+    """One music library -> units of kind "music".
+
+    A tagged album is one work (format "album"). Jellyfin also makes an "album" out of a folder
+    of untagged files (a folder of DJ sets becomes the album "sets"); those recordings are works
+    of their own (format "mix"), and the folder album itself is not listed."""
+    def get(types):
+        return c.get(f"/Users/{uid}/Items", params={
+            "ParentId": v["Id"], "Recursive": "true", "IncludeItemTypes": types, "Fields": MUSIC_FIELDS,
+            "EnableImageTypes": "Primary", "EnableUserData": "false"}).json().get("Items", [])
+    albums, tracks = get("MusicAlbum"), get("Audio")
+    by_album = {}
+    for tr in tracks:
+        by_album.setdefault(tr.get("AlbumId") or "", []).append(tr)
+    lib = v.get("Name") or ""
+
+    def unit(it, fmt, extra, cover_id=None):
+        has_img = bool((it.get("ImageTags") or {}).get("Primary"))
+        return Unit(source="jellyfin", source_id=it["Id"], kind="music", format=fmt,
+                    title=it.get("Name") or "", authors=_artists(it), year=it.get("ProductionYear"),
+                    description=(it.get("Overview") or "").strip(), genres=it.get("Genres") or [],
+                    tags=it.get("Tags") or [], url=f"{base}/web/#/details?id={it['Id']}" if base else "",
+                    cover=f"jellyfin:{it['Id']}" if has_img else (f"jellyfin:{cover_id}" if cover_id else ""),
+                    duration=(it["RunTimeTicks"] / 1e7) if it.get("RunTimeTicks") else None,
+                    added=(it.get("DateCreated") or "")[:10], library=lib, extra=extra)
+
+    units, album_ids = [], set()
+    for al in albums:
+        album_ids.add(al["Id"])
+        ts = by_album.get(al["Id"], [])
+        if any(tr.get("Album") for tr in ts):          # a real (tagged) album
+            units.append(unit(al, "album", {"tracks": len(ts)}))
+        else:                                          # a folder of untagged recordings
+            img = al["Id"] if (al.get("ImageTags") or {}).get("Primary") else None
+            units += [unit(tr, "mix", {"folder": al.get("Name") or ""}, img) for tr in ts]
+    for aid, ts in by_album.items():                   # tracks Jellyfin put in no album at all
+        if aid not in album_ids:
+            units += [unit(tr, "mix", {}) for tr in ts]
     return units
 
 

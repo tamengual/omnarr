@@ -28,10 +28,10 @@ CREATE TABLE IF NOT EXISTS accounts (
   pin_salt TEXT, pin_hash TEXT, jellyfin_user TEXT, abs_user TEXT, abs_api_key TEXT,
   ha_user_id TEXT UNIQUE, created REAL,
   can_request INTEGER NOT NULL DEFAULT 1, can_download INTEGER NOT NULL DEFAULT 0,
-  can_upload INTEGER NOT NULL DEFAULT 0, can_ask INTEGER NOT NULL DEFAULT 0,
+  can_upload INTEGER NOT NULL DEFAULT 0, can_ask INTEGER NOT NULL DEFAULT 0, can_music INTEGER NOT NULL DEFAULT 0,
   email TEXT, notify_email INTEGER NOT NULL DEFAULT 1, kosync_user TEXT, kosync_key TEXT)
 """
-PERMISSIONS = ("can_request", "can_ask", "can_download", "can_upload", "adult_allowed")
+PERMISSIONS = ("can_request", "can_ask", "can_download", "can_upload", "can_music", "adult_allowed")
 INVITES = """
 CREATE TABLE IF NOT EXISTS invites (
   id INTEGER PRIMARY KEY, token_hash TEXT UNIQUE, created_by INTEGER, created REAL, expires REAL,
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS invites (
 """
 ROLES = ("admin", "member")
 PUBLIC_FIELDS = ("id", "username", "role", "adult_allowed", "can_request", "can_ask", "can_download", "can_upload",
-                 "jellyfin_user", "abs_user", "created", "ha_user_id", "email", "notify_email", "kosync_user")
+                 "can_music", "jellyfin_user", "abs_user", "created", "ha_user_id", "email", "notify_email", "kosync_user")
 
 
 def hash_secret(secret, salt):
@@ -56,7 +56,7 @@ def ensure(con):
     con.execute(SCHEMA)
     con.execute(INVITES)
     cols = _columns(con, "accounts")
-    for col, default in (("can_request", 1), ("can_download", 0), ("can_upload", 0), ("can_ask", 0), ("notify_email", 1)):
+    for col, default in (("can_request", 1), ("can_download", 0), ("can_upload", 0), ("can_ask", 0), ("can_music", 0), ("notify_email", 1)):
         if col not in cols:
             con.execute(f"ALTER TABLE accounts ADD COLUMN {col} INTEGER NOT NULL DEFAULT {default}")
     for col in ("email", "kosync_user", "kosync_key"):
@@ -131,7 +131,7 @@ def allowed(account, permission):
 
 
 def create(con, username, password=None, role="member", adult_allowed=False, ha_user_id=None,
-           can_request=True, can_download=False, can_upload=False, can_ask=False, email=None):
+           can_request=True, can_download=False, can_upload=False, can_ask=False, email=None, can_music=False):
     if role not in ROLES:
         raise ValueError("role must be admin or member")
     username = _clean_username(username)
@@ -145,10 +145,10 @@ def create(con, username, password=None, role="member", adult_allowed=False, ha_
         hash_ = hash_secret(password, salt)
     cur = con.execute(
         "INSERT INTO accounts (username, salt, hash, role, adult_allowed, ha_user_id, created, can_request, can_download, "
-        "can_upload, can_ask, email) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "can_upload, can_ask, email, can_music) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (username, salt, hash_, role, int(bool(adult_allowed)), ha_user_id, time.time(),
          int(bool(can_request)), int(bool(can_download)), int(bool(can_upload)), int(bool(can_ask)),
-         _clean_email(email)))
+         _clean_email(email), int(bool(can_music))))
     con.commit()
     return cur.lastrowid
 
@@ -277,7 +277,8 @@ def accept_invite(con, token, username, password):
     preset = json.loads(row["preset"] or "{}")
     aid = create(con, username, password, preset.get("role", "member"), adult_allowed=preset.get("adult_allowed"),
                  can_request=preset.get("can_request"), can_download=preset.get("can_download"),
-                 can_upload=preset.get("can_upload"), can_ask=preset.get("can_ask"), email=row["email"])
+                 can_upload=preset.get("can_upload"), can_ask=preset.get("can_ask"), email=row["email"],
+                 can_music=preset.get("can_music"))
     con.execute("UPDATE invites SET used_by=?, used_at=? WHERE id=?", (aid, time.time(), row["id"]))
     con.commit()
     return aid

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.21 — 2026-12-04
+
+- **Music.** Omnarr now shows the music libraries from Jellyfin. Tagged albums play as one item, with their tracks as chapters. Untagged recordings, such as DJ sets, each appear as their own "mix". Everything plays in the built-in audio player, and each person resumes from their own place.
+- Music is a per-account switch ("Music" under account permissions). It's off by default and always on for admins. Without it, music doesn't appear in search, home rows or work pages.
+- Files a browser can't play directly (AIFF, ALAC) are converted on the fly.
+
 ## 1.0.20 — 2026-12-04
 
 - **Fixed: wanted books grabbing the wrong torrents.** A wanted book with a short or common title ("1984", "Cosmos", "Brave New World") matched any listing with those words in it, so Omnarr kept trying textbooks, albums and comics, and the failed ones filled up your download client. A listing now has to name the author or be just the title. Translations, audiobooks and films are skipped when you asked for an ebook, and so are torrents with no seeders.

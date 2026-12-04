@@ -53,7 +53,7 @@ def _csv(v):
     return [x for x in (v or "").split(",") if x]
 
 
-def _where(p, adult_ok):
+def _where(p, adult_ok, music_ok=False):
     """Build WHERE clauses from request params. Returns (sql list, args list, uses_fts)."""
     where, args = [], []
     q = (p.get("q") or "").strip()
@@ -63,6 +63,8 @@ def _where(p, adult_ok):
         args.append(_fts_query(q))
     if p.get("hidden") != "1":
         where.append("w.hidden = 0")
+    if not music_ok:                               # music is per-account (accounts.can_music)
+        where.append("w.kind <> 'music'")
     # Adult items: never without an unlocked session (server-side gate). Even when
     # unlocked they stay out of normal browsing and only appear in the adult section
     # (adult=only, or kind=scene) or when explicitly mixed in (adult=include).
@@ -135,11 +137,11 @@ def summary(r):
     }
 
 
-def search(path, p, adult_ok=False, account_id=None):
+def search(path, p, adult_ok=False, account_id=None, music_ok=False):
     con = connect(path, account_id)
     W = con.works
     try:
-        where, args, fts = _where(p, adult_ok)
+        where, args, fts = _where(p, adult_ok, music_ok)
         wsql = ("WHERE " + " AND ".join(where)) if where else ""
         sort = p.get("sort") or ("relevance" if fts else "title")
         desc = p.get("order", "desc" if sort in ("added", "rating", "progress", "recent") else "asc") == "desc"
@@ -176,12 +178,12 @@ def search(path, p, adult_ok=False, account_id=None):
         con.close()
 
 
-def work(path, wid, adult_ok=False, account_id=None):
+def work(path, wid, adult_ok=False, account_id=None, music_ok=True):
     con = connect(path, account_id)
     W = con.works
     try:
         r = con.execute(f"SELECT * FROM {W} WHERE id=?", (wid,)).fetchone()
-        if not r or (r["adult"] and not adult_ok):
+        if not r or (r["adult"] and not adult_ok) or (r["kind"] == "music" and not music_ok):
             return None
         out = summary(r)
         out.update({

@@ -511,8 +511,12 @@ button:disabled { cursor: wait; opacity: .55; }
 .f-series { --format-color: var(--series); }
 .f-comic { --format-color: var(--comic); }
 .f-game { --format-color: var(--game); }
+.f-music, .f-album, .f-mix { --format-color: var(--audiobook); }
 .f-scene { --format-color: var(--scene); }
 .game-card .cover-shell, .game-detail .detail-cover { aspect-ratio: 1; }
+.music-card .cover-shell, .music-detail .detail-cover { aspect-ratio: 1 / 1; }
+.music-card .card-subtitle { white-space: normal; overflow-wrap: anywhere; }
+.music-detail .detail-intro { min-width: 0; overflow-wrap: anywhere; }
 .more-badge { background: rgba(25, 29, 32, .84); }
 .finished-mark { position: absolute; z-index: 3; right: 7px; top: 7px; display: grid; place-items: center; width: 24px; height: 24px; border: 2px solid rgba(255,255,255,.75); border-radius: 50%; background: #1e8161; color: #fff; box-shadow: 0 2px 5px rgba(0,0,0,.25); }
 .finished-mark svg { width: 14px; height: 14px; stroke-width: 2.5; }
