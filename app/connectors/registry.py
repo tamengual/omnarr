@@ -327,7 +327,7 @@ APPS = [
                  "help": "e.g. https://ntfy.sh/your-topic, a Discord channel webhook, or http://homeassistant:8123/api/webhook/<id>"},
                 {"key": "format", "label": "Format (json, ntfy or discord)", "type": "text", "required": False, "placeholder": "json"},
                 {"key": "events", "label": "Only these events (leave empty for all)", "type": "list", "required": False,
-                 "help": "request_ready, approval_needed, request_decided, account_joined, upload"}]},
+                 "help": "request_ready, request_attention, approval_needed, request_decided, account_joined, upload"}]},
     {"key": "tailscale", "label": "Tailscale (private access)", "category": "Other", "test": _test_tailscale,
      "about": "Let people ask for private-network access from \"Use on your devices\". When you approve, Omnarr creates a "
               "single-use Tailscale invite that shares just this one machine with their own Tailscale account.",

@@ -1061,7 +1061,7 @@ let uploadController;
 let uploadConfig;
 let uploadFiles = [];
 let uploadBusy = false;
-let uploadOptionsReady = false;
+let setupOptionsReady = false;
 
 function resetUpload() {
   uploadController?.abort();
@@ -1189,6 +1189,44 @@ $("#upload-form").addEventListener("submit", async (event) => {
   }
 });
 
+function fillBookOptions(options) {
+  $("#book-server-time").textContent = options.server_time ? `(currently ${options.server_time})` : "";
+  for (const group of $$("#book-options-form [data-option]")) {
+    const values = options[group.dataset.option] || {};
+    for (const input of $$("input", group)) {
+      if (input.type === "checkbox") input.checked = values[input.name] === true;
+      else input.value = values[input.name] ?? "";
+    }
+  }
+}
+
+$("#book-options-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!isAdmin() || settingsBusy || !settingsController || !setupOptionsReady) return;
+  const controller = settingsController;
+  const message = $("#book-options-message");
+  const values = {};
+  for (const group of $$("[data-option]", event.currentTarget)) {
+    const fields = values[group.dataset.option] = {};
+    for (const input of $$("input", group)) {
+      fields[input.name] = input.type === "checkbox" ? input.checked : input.type === "number" ? input.valueAsNumber : input.value;
+    }
+  }
+  settingsPending(true);
+  connectionMessage(message, "Saving book settings…", "busy");
+  try {
+    const result = await api("api/setup/options", { method: "POST", body: JSON.stringify(values), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]) });
+    if (controller !== settingsController) return;
+    if (!result.ok) throw new Error("Book settings were not saved.");
+    fillBookOptions(result.options);
+    connectionMessage(message, "Book settings saved.", "success");
+  } catch (error) {
+    if (controller === settingsController && error.message !== "login") connectionMessage(message, error.message, "error");
+  } finally {
+    if (controller === settingsController) settingsPending(false);
+  }
+});
+
 function fillUploadOptions(options) {
   const form = $("#upload-options-form");
   form.elements.upload_dir.value = options.upload_dir || "";
@@ -1200,7 +1238,7 @@ function fillUploadOptions(options) {
 
 $("#upload-options-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!isAdmin() || settingsBusy || !settingsController || !uploadOptionsReady) return;
+  if (!isAdmin() || settingsBusy || !settingsController || !setupOptionsReady) return;
   const form = event.currentTarget;
   const controller = settingsController;
   const values = { upload_dir: form.elements.upload_dir.value.trim(), upload_audio_dir: form.elements.upload_audio_dir.value.trim(), upload_comics_dir: form.elements.upload_comics_dir.value.trim(), upload_max_mb: Number(form.elements.upload_max_mb.value), public_url: form.elements.public_url.value.trim() };
@@ -1224,7 +1262,7 @@ $("#upload-options-form").addEventListener("submit", async (event) => {
 function applyAccountChrome() {
   $("#signed-in-user").textContent = currentUser?.username || "";
   $("#signed-in-user").title = currentUser?.username || "";
-  for (const id of ["settings-private", "settings-uploads", "settings-devices", "settings-admin-connections", "settings-users", "reindex"]) $("#" + id).hidden = !isAdmin();
+  for (const id of ["settings-private", "settings-books", "settings-uploads", "settings-devices", "settings-admin-connections", "settings-users", "reindex"]) $("#" + id).hidden = !isAdmin();
   $("#upload-open").hidden = permissions.can_upload !== true;
   if (permissions.can_upload !== true) resetUpload();
 }
@@ -1760,7 +1798,10 @@ function stopSettings() {
   settingsController = null;
   settingsApps = [];
   settingsBusy = false;
-  uploadOptionsReady = false;
+  setupOptionsReady = false;
+  $("#book-options-form").reset();
+  $$("input, button", $("#book-options-form")).forEach((control) => { control.disabled = true; });
+  connectionMessage($("#book-options-message"), "");
   $("#upload-options-form").reset();
   $("#devices-settings-form").reset();
   $$("input, textarea, button[type=submit]", $("#devices-settings-form")).forEach((control) => { control.disabled = true; });
@@ -1791,7 +1832,8 @@ function connectionMessage(element, message, state = "") {
 function settingsPending(pending) {
   settingsBusy = pending;
   $("#settings-adult").disabled = pending;
-  $$("input, button", $("#upload-options-form")).forEach((control) => { control.disabled = pending || !uploadOptionsReady; });
+  $$("input, button", $("#book-options-form")).forEach((control) => { control.disabled = pending || !setupOptionsReady; });
+  $$("input, button", $("#upload-options-form")).forEach((control) => { control.disabled = pending || !setupOptionsReady; });
   $$("input, button", $("#settings-connections")).forEach((control) => { control.disabled = pending; });
 }
 
@@ -1813,8 +1855,9 @@ async function loadConnections(message = "", focusKey) {
       }
     }
     applyAdultOption(Boolean(data.options?.adult_enabled));
+    fillBookOptions(data.options || {});
     fillUploadOptions(data.options || {});
-    uploadOptionsReady = true;
+    setupOptionsReady = true;
     renderConnections();
     connectionMessage($("#settings-status"), message || (settingsApps.length ? "" : "No apps are available to connect."), message ? "success" : "");
     if (focusKey) $$(".connection-card").find((card) => card.dataset.key === focusKey)?.querySelector(".connection-edit").focus();
@@ -2385,10 +2428,10 @@ function releaseDetails(release) {
 }
 
 function wantedStatus(item) {
-  const label = { searching: "Searching", downloading: "Downloading", done: "Found" }[item.status] || "Searching";
+  const label = { searching: "Searching", downloading: "Downloading", attention: "Needs attention", parked: "Parked", done: "Found" }[item.status] || "Searching";
   const tone = item.status === "done" ? " state-available" : item.status === "downloading" ? " state-coming" : "";
   let next = "";
-  if (item.status !== "done" && item.next_search != null && Number.isFinite(Number(item.next_search))) {
+  if (item.status === "searching" && item.next_search != null && Number.isFinite(Number(item.next_search))) {
     const seconds = Number(item.next_search) - Date.now() / 1000;
     const [unit, divisor] = seconds >= 86400 ? ["day", 86400] : seconds >= 3600 ? ["hour", 3600] : ["minute", 60];
     const relative = seconds <= 0 ? "now" : new Intl.RelativeTimeFormat("en", { numeric: "always" }).format(Math.max(1, Math.round(seconds / divisor)), unit);
@@ -3251,7 +3294,8 @@ function wantedActivity(items) {
     const id = String(item.id);
     const context = `${item.title || "Untitled book"} (${item.format})`;
     const disabled = wantedPending.has(id) ? " disabled" : "";
-    return `<li class="wanted-row" data-wanted-id="${esc(id)}"><div class="wanted-copy"><strong>${esc(item.title || "Untitled book")}</strong>${item.author ? `<p class="hint">${esc(item.author)}</p>` : ""}${wantedStatus(item)}<p class="hint request-message" role="status" aria-atomic="true">${esc(wantedMessages.get(id) || "")}</p></div>${canRequest() ? `<div class="wanted-actions"><button class="secondary-button live-button" type="button" data-wanted-action="search" aria-label="Search now for ${esc(context)}"${disabled}>Search now</button><button class="text-button live-button" type="button" data-wanted-action="stop" aria-label="Stop looking for ${esc(context)}"${disabled}>Stop looking</button></div>` : ""}</li>`;
+    const searchLabel = ["attention", "parked"].includes(item.status) ? "Search again" : "Search now";
+    return `<li class="wanted-row" data-wanted-id="${esc(id)}"><div class="wanted-copy"><strong>${esc(item.title || "Untitled book")}</strong>${item.author ? `<p class="hint">${esc(item.author)}</p>` : ""}${wantedStatus(item)}<p class="hint request-message" role="status" aria-atomic="true">${esc(wantedMessages.get(id) || "")}</p></div>${canRequest() ? `<div class="wanted-actions"><button class="secondary-button live-button" type="button" data-wanted-action="search" aria-label="${searchLabel} for ${esc(context)}"${disabled}>${searchLabel}</button><button class="text-button live-button" type="button" data-wanted-action="stop" aria-label="Stop looking for ${esc(context)}"${disabled}>Stop looking</button></div>` : ""}</li>`;
   }).join("") || '<li class="hint">No books on the wanted list.</li>'}</ul>`;
 }
 

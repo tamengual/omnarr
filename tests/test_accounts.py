@@ -84,6 +84,13 @@ def test_member_cannot_do_admin_things(app2):
     assert admin.get("/api/accounts").status_code == 200
 
 
+def test_member_cannot_enable_book_automation(app2):
+    main, admin, member, sam = app2
+    for key in ("counterparts", "autoalign"):
+        assert member.post("/api/setup/options", json={key: {"enabled": True}}).status_code == 403
+        assert main._book_options()[key]["enabled"] is False
+
+
 def test_last_admin_is_protected(app2):
     main, admin, member, sam = app2
     me = admin.get("/api/me").json()["id"]

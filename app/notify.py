@@ -8,7 +8,7 @@ Two kinds of delivery:
   * email to the person concerned (needs the "email" connection, an address on their account,
     and "Email me" left on in My account). Admins get an email when something needs approval.
 
-Events: request_ready, approval_needed, request_decided, account_joined, upload.
+Events: request_ready, request_attention, approval_needed, request_decided, account_joined, upload.
 Sending never blocks or breaks the action that triggered it.
 """
 import logging
@@ -18,7 +18,7 @@ import threading
 import httpx
 
 log = logging.getLogger("omnarr.notify")
-EVENTS = ("request_ready", "approval_needed", "request_decided", "account_joined", "upload")
+EVENTS = ("request_ready", "request_attention", "approval_needed", "request_decided", "account_joined", "upload")
 
 
 def _webhook(s, event, title, message, url):

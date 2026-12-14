@@ -7,7 +7,8 @@ A wanted row is one book in one format (ebook | audiobook). A background tick:
     tried before. A failure retries soon with another release, up to QUICK_TRIES in a row;
     after that, and when nothing is acceptable yet, it waits RETRY_DAYS. A listing must name
     the author (or be just the title) and have seeders, so a short title like "1984" does not
-    pull in every textbook and album with that year in its name. Nothing is ever given up on.
+    pull in every textbook and album with that year in its name. Two unmatched completed
+    downloads pause automatic searches until the user intervenes.
 """
 import html
 import json
@@ -16,6 +17,7 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import closing, nullcontext
 
 from . import normalize, requests_, search
 
@@ -36,6 +38,13 @@ SIZE = {"ebook": (40_000, 150_000_000), "audiobook": (30_000_000, 4_000_000_000)
 def shelfmark_type(fmt):
     """Shelfmark only knows ebook/audiobook; comics are searched as ebooks."""
     return "audiobook" if fmt == "audiobook" else "ebook"
+
+
+# Library titles can name a series or be called "Saga" without being a set, so counterparts uses
+# MULTI_BOOK (explicit sets only). Release choice keeps the 1.1.0 PACK pattern unchanged.
+MULTI_BOOK = re.compile(
+    r"\b(?:box(?:ed)?\s*set|bundle|omnibus|collection\s+of|complete\s+series|trilogy\s+set|"
+    r"\d+\s*[-‐‑–—]\s*books?|\d+\s*books|(?:books?|volumes?)\s*\d+\s*(?:[-‐‑–—]|to|thru)\s*\d+)\b", re.I)
 PACK = re.compile(r"\b(collection|complete|series|saga|trilogy|omnibus|box\s*set|books?\s*\d+\s*(-|–|to|thru)\s*\d+|\d+\s*books)\b", re.I)
 JUNK = re.compile(r"\b(summary|study guide|sparknotes|cliffs?notes|analysis of|workbook)\b", re.I)
 # a translation or foreign edition (indexers rarely fill in the language)
@@ -59,15 +68,33 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS wanted_books (
   id INTEGER PRIMARY KEY, work_id TEXT, title TEXT, author TEXT, format TEXT,
   provider TEXT, book_id TEXT, status TEXT, attempts INTEGER DEFAULT 0, tried TEXT DEFAULT '[]',
   current TEXT, current_title TEXT, created REAL, last_search REAL, next_search REAL, done_at REAL, note TEXT,
-  account_id INTEGER)"""
+  account_id INTEGER, unmatched INTEGER NOT NULL DEFAULT 0, auto_misses INTEGER, auto_restarted REAL)"""
 
 
 def _con(state_path):
     con = sqlite3.connect(state_path)
     con.row_factory = sqlite3.Row
     con.execute(SCHEMA)
-    if "account_id" not in {r[1] for r in con.execute("PRAGMA table_info(wanted_books)")}:
+    con.execute("""CREATE TABLE IF NOT EXISTS removed_wanted (
+                   title TEXT COLLATE NOCASE, format TEXT, PRIMARY KEY(title,format))""")
+    columns = {r[1] for r in con.execute("PRAGMA table_info(wanted_books)")}
+    if "account_id" not in columns:
         con.execute("ALTER TABLE wanted_books ADD COLUMN account_id INTEGER")      # who asked (0.3+)
+    if "auto_restarted" not in columns:
+        con.execute("ALTER TABLE wanted_books ADD COLUMN auto_restarted REAL")
+    if "unmatched" not in columns:
+        con.execute("ALTER TABLE wanted_books ADD COLUMN unmatched INTEGER NOT NULL DEFAULT 0")
+        con.execute("UPDATE wanted_books SET unmatched=1 WHERE note LIKE 'downloaded but never reached the library%'")
+    if "auto_misses" not in columns:
+        # NULL means manual. The original auto: note is overwritten on the first search.
+        con.execute("ALTER TABLE wanted_books ADD COLUMN auto_misses INTEGER")
+        con.execute("UPDATE wanted_books SET auto_misses=0 WHERE note LIKE 'auto:%'")
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='counterparts'").fetchone():
+            con.execute("UPDATE wanted_books SET auto_misses=0 WHERE id IN (SELECT wanted_id FROM counterparts)")
+        # Old loops may already have overwritten the note, including on pass 18 databases.
+        con.execute("""UPDATE wanted_books SET unmatched=1 WHERE unmatched=0 AND status<>'done'
+                       AND json_valid(tried) AND json_array_length(tried)>=2""")
+        con.commit()
     return con
 
 
@@ -86,51 +113,67 @@ def list_all(state_path):
 
 
 def add(state_path, title, author, fmt, work_id=None, provider=None, book_id=None, current=None, current_title=None,
-        account_id=None):
+        account_id=None, *, note="", connection=None):
     if fmt not in FORMATS:
         raise ValueError("format must be ebook, audiobook or comic")
-    con = _con(state_path)
-    try:
-        dup = con.execute("""SELECT id FROM wanted_books WHERE format=? AND status<>'done' AND lower(title)=lower(?)""",
+    # Counterpart tracking and the wanted row must commit together.
+    with (nullcontext(connection) if connection is not None else closing(_con(state_path))) as con:
+        if connection is None:
+            con.execute("BEGIN IMMEDIATE")
+        dup = con.execute("""SELECT id, status, auto_misses FROM wanted_books
+                             WHERE format=? AND status<>'done' AND lower(title)=lower(?)""",
                           (fmt, title)).fetchone()
         now = time.time()
         if dup:
             wid = dup["id"]
+            reset_misses = 0 if dup["auto_misses"] is not None else None
+            restarted = now if dup["auto_misses"] is not None else None
             if current:
-                con.execute("UPDATE wanted_books SET status='downloading', current=?, current_title=?, last_search=? WHERE id=?",
-                            (current, current_title, now, wid))
+                con.execute("""UPDATE wanted_books SET status='downloading', current=?, current_title=?, last_search=?,
+                               account_id=coalesce(account_id,?), auto_misses=?, auto_restarted=?, note='' WHERE id=?""",
+                            (current, current_title, now, account_id, reset_misses, restarted, wid))
+            elif dup["status"] in ("attention", "parked"):
+                con.execute("""UPDATE wanted_books SET status='searching', next_search=?, note='',
+                               account_id=coalesce(account_id,?), auto_misses=?, auto_restarted=? WHERE id=?""",
+                            (now, account_id, reset_misses, restarted, wid))
         else:
             cur = con.execute("""INSERT INTO wanted_books (work_id, title, author, format, provider, book_id, status,
-                                 current, current_title, created, last_search, next_search, note, account_id)
-                                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                 current, current_title, created, last_search, next_search, note, account_id, auto_misses)
+                                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                               (work_id, title, author, fmt, provider, book_id,
                                "downloading" if current else "searching", current, current_title,
-                               now, now if current else None, now, "", account_id))
+                               now, now if current else None, now, note, account_id, 0 if note.startswith("auto:") else None))
             wid = cur.lastrowid
-        con.commit()
+        if connection is None:
+            con.commit()
         return wid
-    finally:
-        con.close()
 
 
 def remove(state_path, wid):
-    con = _con(state_path)
-    with con:
+    with closing(_con(state_path)) as con, con:
+        # Keep title/format history even for manual requests removed before automation was enabled.
+        con.execute("INSERT OR IGNORE INTO removed_wanted SELECT title, format FROM wanted_books WHERE id=?", (wid,))
+        if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='counterparts'").fetchone():
+            con.execute("UPDATE counterparts SET skipped='removed', wanted_id=NULL WHERE wanted_id=?", (wid,))
         con.execute("DELETE FROM wanted_books WHERE id=?", (wid,))
-    con.close()
 
 
 def search_now(state_path, wid):
     con = _con(state_path)
+    now = time.time()
     with con:
-        con.execute("UPDATE wanted_books SET next_search=?, status=CASE WHEN status='done' THEN status ELSE 'searching' END WHERE id=?",
-                    (time.time(), wid))
+        con.execute("""UPDATE wanted_books SET next_search=?, status='searching',
+                       auto_misses=CASE WHEN status='parked' THEN 0 ELSE auto_misses END,
+                       auto_restarted=CASE WHEN auto_misses IS NOT NULL THEN ? END,
+                       note=CASE WHEN status IN ('attention','parked') THEN '' ELSE note END WHERE id=? AND status!='done'""",
+                    (now, now, wid))
     con.close()
 
 
 # ── release choice ───────────────────────────────────────────────────────────
 def _words(s):
-    return re.findall(r"[a-z0-9]+", html.unescape(s or "").lower())
+    # fold accents so "Durán" in a listing matches the folded surname "duran" from normalize.surname
+    return re.findall(r"[a-z0-9]+", normalize.fold(html.unescape(s or "")))
 
 
 def _first_surname(author):
@@ -194,6 +237,9 @@ def acceptable(rel, want_title, fmt, tried, author=None):
         return False, "summary/guide"
     if PACK.search(t) and not PACK.search(want_title):
         return False, "pack/collection"
+    number = normalize.volume_number(want_title)
+    if number and number.explicit and not normalize.volumes_agree(number, normalize.volume_number(t)):
+        return False, "different volume"
     why = _title_matches(t, want_title, fmt, author)
     return (False, why) if why else (True, "")
 
@@ -222,21 +268,55 @@ def _resolve_candidate(cfg, row):
 
 
 # ── the tick ─────────────────────────────────────────────────────────────────
+def _match_columns(con):
+    """Some indexes only have work titles. Full indexes retain raw titles in editions."""
+    editions = con.execute("SELECT 1 FROM sqlite_master WHERE name='editions'").fetchone()
+    raw = ("(SELECT json_group_array(json_array(format,title)) FROM editions WHERE work_id=works.id)"
+           if editions else "'[]'")
+    return f"{raw} AS raw_titles"
+
+
+def _volume(work, formats):
+    """The work's display title may already have lost a 'Book N' suffix."""
+    fallback = None
+    for fmt, title in json.loads(work["raw_titles"]):
+        if fmt in formats and (number := normalize.volume_number(title)) is not None:
+            if number.explicit:
+                return number
+            fallback = fallback or number
+    return fallback or normalize.volume_number(work["title"])
+
+
 def _in_library(index_path, row):
     con = search.connect(index_path)
     try:
         # a comic counts as arrived in Komga (comic) or Calibre (ebook)
         fmts = ("comic", "ebook") if row["format"] == "comic" else (row["format"],)
+        columns = _match_columns(con)
+        source_num = None
         if row["work_id"]:
-            r = con.execute("SELECT formats FROM works WHERE id=?", (row["work_id"],)).fetchone()
-            if r and set(fmts) & set(json.loads(r["formats"] or "[]")):
-                return True
-        sn = normalize.surname(row["author"] or "")
+            r = con.execute(f"SELECT title, formats, {columns} FROM works WHERE id=?", (row["work_id"],)).fetchone()
+            if r:
+                formats = set(json.loads(r["formats"] or "[]"))
+                if formats.intersection(fmts):
+                    return True
+                source_num = _volume(r, formats)
+        volume = normalize.volume_number(row["title"])
+        if volume is None or (not volume.explicit and source_num and source_num.explicit):
+            volume = source_num
+        reject_junk = not JUNK.search(row["title"] or "")
+        author = (row["author"] or "").strip()
+        keys = normalize.author_keys(author)
+        titles = normalize.variants(row["title"])
         like = " OR ".join("formats LIKE ?" for _ in fmts)
-        for r in con.execute(f"SELECT title, authors, formats FROM works WHERE kind IN ('book','comic') AND ({like})",
+        for r in con.execute(f"SELECT title, authors, {columns} FROM works WHERE kind IN ('book','comic') AND ({like})",
                              [f'%"{f}"%' for f in fmts]):
-            a = (json.loads(r["authors"] or "[]") or [""])[0]
-            if (not sn or normalize.surname(a) == sn) and normalize.same_book(row["title"], row["author"] or "", r["title"], a) >= normalize.THRESHOLD:
+            if reject_junk and JUNK.search(r["title"] or ""):
+                continue
+            if author and not any(keys.agrees(normalize.author_keys(a)) for a in json.loads(r["authors"] or "[]")):
+                continue
+            if (normalize.volumes_agree(volume, _volume(r, fmts))
+                    and normalize.similarity(titles, normalize.variants(r["title"])) >= normalize.THRESHOLD):
                 return True
     finally:
         con.close()
@@ -303,24 +383,38 @@ def tick(cfg, state_path, index_path):
                            "note": "downloaded; sent to Komga" + ("" if scanned else " (Komga not connected: scan it yourself)")}
                 elif bucket == "complete" and now - (row["last_search"] or now) > STUCK_DAYS * 86400:
                     tried = json.loads(row["tried"] or "[]") + [row["current"]]
-                    upd = {"status": "searching", "tried": json.dumps(tried), "current": None, "next_search": now,
-                           "note": "downloaded but never reached the library; trying another copy"}
+                    upd = {"tried": json.dumps(tried), "current": None, "unmatched": row["unmatched"] + 1}
+                    if row["unmatched"]:
+                        upd.update(status="attention", next_search=None,
+                                   note="downloaded twice but it never matched your library — check it")
+                    else:
+                        upd.update(status="searching", next_search=now,
+                                   note="downloaded but never reached the library; trying another copy")
             elif row["status"] == "searching" and (row["next_search"] or 0) <= now:
                 upd = _search_once(cfg, row, now)
+                if row["auto_misses"] is not None and upd.get("status") == "downloading":
+                    upd["auto_misses"] = 0
         except Exception as e:
             log.warning("wanted %s (%s) failed: %s", row["id"], row["title"], e)
+            if row["status"] in ("attention", "parked"):
+                continue  # keep the reason for pausing if the library is temporarily unavailable
             upd = {"next_search": now + 3600, "note": f"error: {type(e).__name__}: {e}"[:200]}
-        if upd.get("status") == "done":
-            from . import notify
-            notify.send(cfg, state_path, "request_ready", f"Ready: {row['title']}",
-                        f"{row['title']} ({row['format']}) is now in the library.",
-                        to=[row["account_id"]] if row.get("account_id") else ())
         if upd:
-            con = _con(state_path)
-            with con:
-                con.execute(f"UPDATE wanted_books SET {', '.join(k + '=?' for k in upd)} WHERE id=?",
-                            list(upd.values()) + [row["id"]])
-            con.close()
+            with closing(_con(state_path)) as con, con:
+                changed = con.execute(f"UPDATE wanted_books SET {', '.join(k + '=?' for k in upd)} WHERE id=? AND status=?",
+                                      list(upd.values()) + [row["id"], row["status"]]).rowcount
+            if not changed:
+                continue
+            if upd.get("status") == "done":
+                from . import notify
+                notify.send(cfg, state_path, "request_ready", f"Ready: {row['title']}",
+                            f"{row['title']} ({row['format']}) is now in the library.",
+                            to=[row["account_id"]] if row.get("account_id") else ())
+            elif upd.get("unmatched") == 2:
+                from . import notify
+                notify.send(cfg, state_path, "request_attention", f"Check download: {row['title']}",
+                            f"{row['title']} ({row['format']}): {upd['note']}",
+                            to=[row["account_id"]] if row["account_id"] else (), to_admins=not row["account_id"])
             log.info("wanted '%s' (%s): %s", row["title"], row["format"], upd.get("note") or upd.get("status"))
 
 
@@ -339,6 +433,15 @@ def _follow_readmeabook(cfg, row, now):
     return {"note": f"ReadMeABook: {state.replace('_', ' ')}" + (f" ({int(progress)}%)" if progress else "")}
 
 
+def _no_copy(row, now, note):
+    update = {"last_search": now, "next_search": now + RETRY_DAYS * 86400, "note": note}
+    if row["auto_misses"] is not None:
+        update["auto_misses"] = row["auto_misses"] + 1
+        if update["auto_misses"] >= 3:
+            update.update(status="parked", next_search=None, note="no copy found after 3 searches; Search again to retry")
+    return update
+
+
 def _hand_off(cfg, row, now, route):
     """Requests for this format go somewhere other than Shelfmark (ReadMeABook, your URL, a plug-in)."""
     from . import extend
@@ -347,8 +450,7 @@ def _hand_off(cfg, row, now, route):
         s = cfg.source("readmeabook")
         book = readmeabook.best_match(s, re.split(r"\s+/\s+", row["title"])[0], row["author"] or "")
         if not book:
-            return {"last_search": now, "next_search": now + RETRY_DAYS * 86400,
-                    "note": f"not found on Audible via ReadMeABook yet; next try in {RETRY_DAYS} days"}
+            return _no_copy(row, now, f"not found on Audible via ReadMeABook yet; next try in {RETRY_DAYS} days")
         rid, state, msg = readmeabook.request(s, book)
         if state in readmeabook.DONE and not rid:
             return {"last_search": now, "next_search": now + 86400, "note": "ReadMeABook says it's already in your library"}
@@ -370,7 +472,7 @@ def _search_once(cfg, row, now):
         return _hand_off(cfg, row, now, route)
     provider, book_id = _resolve_candidate(cfg, row)
     if not provider:
-        return {"last_search": now, "next_search": now + RETRY_DAYS * 86400, "note": "book not found in metadata search yet"}
+        return _no_copy(row, now, "book not found in metadata search yet")
     tried = set(json.loads(row["tried"] or "[]"))
     releases = requests_.book_releases(cfg, provider, book_id, shelfmark_type(row["format"]))
     good, reasons = [], {}
@@ -383,8 +485,8 @@ def _search_once(cfg, row, now):
     base = {"provider": provider, "book_id": book_id, "last_search": now, "attempts": (row["attempts"] or 0) + 1}
     if not good:
         why = ", ".join(f"{n} {k}" for k, n in sorted(reasons.items(), key=lambda x: -x[1])[:3]) or "no releases"
-        return {**base, "next_search": now + RETRY_DAYS * 86400,
-                "note": f"no acceptable copy yet ({len(releases)} found: {why}); next try in {RETRY_DAYS} days"}
+        note = f"no acceptable copy yet ({len(releases)} found: {why}); next try in {RETRY_DAYS} days"
+        return {**base, **_no_copy(row, now, note)}
     pick = sorted(good, key=lambda r: _rank(r, row["format"]))[0]
     payload = dict(pick)
     payload.setdefault("content_type", shelfmark_type(row["format"]))

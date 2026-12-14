@@ -14,7 +14,8 @@ import shutil
 import sqlite3
 import threading
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
+from datetime import datetime
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -30,7 +31,7 @@ cfg = config_mod.load()
 INDEX = cfg.get("index.path", "/data/index.db")
 STATE = cfg.get("index.state", "/data/state.db")
 STATIC = os.path.join(os.path.dirname(__file__), "static")
-from . import adultfind, adulttidy, devices, extend, provision, screenready, stalls, tailnet, watching  # noqa: E402
+from . import adultfind, adulttidy, autoalign, counterparts, devices, extend, provision, screenready, stalls, tailnet, watching  # noqa: E402
 # Plug-ins: *.py files in /data/plugins (or OMNARR_PLUGINS). See docs/extending.md.
 extend.load_plugins(os.environ.get("OMNARR_PLUGINS") or os.path.join(os.path.dirname(STATE) or ".", "plugins"))
 SESSION_DAYS = 90
@@ -51,6 +52,7 @@ async def _lifespan(_app):
 
 app = FastAPI(title="Omnarr", docs_url=None, redoc_url=None, lifespan=_lifespan)
 _index_lock = threading.Lock()
+_index_ready = threading.Event()
 
 
 # ── state DB, accounts and sessions ──────────────────────────────────────────
@@ -702,10 +704,53 @@ def health():
 
 
 # ── setup wizard: connections to the other apps ─────────────────────────────
+BOOK_LIMITS = {"per_day": 50, "max_open": 50, "per_night": 20}
+
+
+def _book_options():
+    options = {}
+    with closing(state()) as con:
+        for key, defaults in (("counterparts", counterparts.DEFAULTS), ("autoalign", autoalign.defaults())):
+            saved = json.loads(_setting(con, key) or "{}")
+            options[key] = {field: saved.get(field, default) for field, default in defaults.items()}
+            for field in BOOK_LIMITS.keys() & options[key].keys():
+                options[key][field] = min(options[key][field], BOOK_LIMITS[field])
+    return options
+
+
+def _book_changes(body):
+    changes = {}
+    for key, current in _book_options().items():
+        if key not in body:
+            continue
+        values = body[key]
+        if not isinstance(values, dict) or values.keys() - current.keys():
+            raise HTTPException(400, f"Invalid {key} settings")
+        for field, value in values.items():
+            if type(value) is not type(current[field]) or (field in BOOK_LIMITS and not 1 <= value <= BOOK_LIMITS[field]):
+                raise HTTPException(400, f"Invalid {key} {field}")
+        updated = {**current, **values}
+        if key == "autoalign":
+            for field, fmt in (("start", "%H:%M"), ("end", "%H:%M"), ("since", "%Y-%m-%d")):
+                try:
+                    if datetime.strptime(updated[field], fmt).strftime(fmt) != updated[field]:
+                        raise ValueError
+                except ValueError:
+                    raise HTTPException(400, f"Invalid Storyteller {field}")
+            if updated["start"] == updated["end"]:
+                raise HTTPException(400, "Choose different start and end times for Storyteller")
+        changes[key] = json.dumps(updated)
+    return changes
+
+
+def _setup_options():
+    return {"adult_enabled": _adult_enabled(), **_upload_settings(), **_book_options(),
+            "server_time": datetime.now().astimezone().strftime("%H:%M %Z")}
+
+
 @app.get("/api/setup/apps")
 def setup_apps():
-    return {"apps": registry.public_specs(cfg.connections(fresh=True)),
-            "options": {"adult_enabled": _adult_enabled(), **_upload_settings()}}
+    return {"apps": registry.public_specs(cfg.connections(fresh=True)), "options": _setup_options()}
 
 
 def _settings_from(app_key, body):
@@ -759,6 +804,7 @@ def setup_delete(app_key: str):
 @app.post("/api/setup/options")
 async def setup_options(request: Request):
     body = await request.json()
+    book_changes = _book_changes(body)
     pub = (body.get("public_url") or "").strip()
     if pub and not pub.startswith(("https://", "http://")):
         raise HTTPException(400, "The public address must start with https:// (or http://)")
@@ -768,6 +814,7 @@ async def setup_options(request: Request):
             raise HTTPException(400, f"{path} isn't a writable folder inside Omnarr's container (mount it read-write)")
     con = state()
     with con:
+        con.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)", book_changes.items())
         if "adult_enabled" in body:
             con.execute("INSERT OR REPLACE INTO settings VALUES ('adult_enabled', ?)", ("1" if body["adult_enabled"] else "0",))
         for key in ("upload_dir", "upload_audio_dir", "upload_comics_dir"):
@@ -780,7 +827,7 @@ async def setup_options(request: Request):
         if "public_url" in body:
             con.execute("INSERT OR REPLACE INTO settings VALUES ('public_url', ?)", (pub.rstrip("/") + "/" if pub else "",))
     con.close()
-    return {"ok": True, "options": {"adult_enabled": _adult_enabled(), **_upload_settings()}}
+    return {"ok": True, "options": _setup_options()}
 
 
 @app.get("/api/search")
@@ -2167,7 +2214,7 @@ def _do_book_download(body, account_id=None):
     fmt = body.get("format") if body.get("format") in wanted.FORMATS else rel.get("content_type")
     if fmt in wanted.FORMATS:
         wanted.add(STATE, (w or {}).get("title") or body.get("title") or rel.get("title") or "",
-                   ((w or {}).get("authors") or [body.get("author") or ""])[0],
+                   normalize.primary_author("; ".join((w or {}).get("authors") or [body.get("author") or ""])),
                    fmt, work_id=(w or {}).get("id"), provider=body.get("provider"), book_id=body.get("book_id"),
                    current=rel.get("source_id"), current_title=rel.get("title"), account_id=account_id)
     return out
@@ -2190,7 +2237,8 @@ async def api_wanted_add(request: Request):
         w = {"id": None, "title": body["title"].strip(), "authors": [(body.get("author") or "").strip()]}
     if not w or fmt not in wanted.FORMATS:
         raise HTTPException(400, "work (or title) and format (ebook|audiobook|comic) required")
-    payload = {"title": w["title"], "author": (w["authors"] or [""])[0], "format": fmt, "work": w["id"],
+    payload = {"title": w["title"], "author": normalize.primary_author("; ".join(w["authors"] or [])),
+               "format": fmt, "work": w["id"],
                "provider": body.get("provider"), "book_id": body.get("book_id")}
     if _needs_approval(request):
         return _queue(request, "wanted", f"{w['title']} ({fmt})", payload)
@@ -2658,7 +2706,9 @@ def _reindex():
         return
     try:
         indexer.run(cfg)
+        _index_ready.set()
     except Exception as e:
+        _index_ready.clear()
         log.error("index build failed: %s", e, exc_info=True)
     finally:
         _index_lock.release()
@@ -2689,6 +2739,11 @@ def _wanted_loop():
     time.sleep(120)                     # let the first index build finish
     last_harder = 0.0
     while True:
+        if _index_ready.is_set() and not _index_lock.locked():
+            try:
+                counterparts.run(STATE, INDEX, _book_options()["counterparts"], cfg=cfg)
+            except Exception:
+                log.exception("automatic book requests failed")
         _wanted_tick()                  # cheap when nothing is due: a few DB reads
         try:
             con = state()
@@ -2713,7 +2768,13 @@ def _wanted_loop():
                 harder.auto(cfg, STATE, lambda a, p, r: live._audit(STATE, a, p, r))
             except Exception as e:
                 log.error("search harder (auto) failed: %s", e, exc_info=True)
-        time.sleep(30 * 60)
+        # Check Storyteller more often without speeding up the other jobs.
+        for _ in range(3):
+            try:
+                autoalign.run(cfg, STATE, _book_options()["autoalign"])
+            except Exception:
+                log.exception("Storyteller auto-alignment failed")
+            time.sleep(10 * 60)
 
 
 def _adult_loop():

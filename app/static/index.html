@@ -157,6 +157,30 @@
             <p id="settings-private-help" class="hint">Show Private and its app connections. The collection stays PIN-locked; turning this off hides it without forgetting your connections.</p>
             <p id="settings-option-message" class="connection-message" role="status" aria-live="polite"></p>
           </section>
+          <section id="settings-books" class="settings-options" aria-labelledby="settings-books-title" hidden>
+            <h2 id="settings-books-title">Book requests and read-alongs</h2>
+            <form id="book-options-form" class="password-form">
+              <fieldset class="device-app-fields" data-option="counterparts">
+                <legend>Missing formats</legend>
+                <label class="check"><input name="enabled" type="checkbox" disabled><span>Request the other format automatically</span></label>
+                <p class="hint">When you add an ebook or audiobook, Omnarr adds the missing format to the wanted list. Choose Stop looking in Activity to skip that book permanently.</p>
+                <label class="check"><input name="backfill" type="checkbox" disabled><span>Include books already in the library, newest first</span></label>
+                <label class="field">Requests per 24 hours<input name="per_day" type="number" min="1" max="50" required disabled></label>
+                <label class="field">Maximum active automatic requests<input name="max_open" type="number" min="1" max="50" required disabled></label>
+              </fieldset>
+              <fieldset class="device-app-fields" data-option="autoalign">
+                <legend>Storyteller</legend>
+                <label class="check"><input name="enabled" type="checkbox" disabled><span>Align read-alongs automatically</span></label>
+                <p class="hint">Align one imported ebook and audiobook pair at a time. Set up the database and admin login in Connections → Storyteller. Times use the server’s local clock <span id="book-server-time"></span>.</p>
+                <label class="field">Start at<input name="start" type="time" required disabled></label>
+                <label class="field">Stop starting new books at<input name="end" type="time" required disabled></label>
+                <label class="field">Imported on or after<input name="since" type="date" required disabled></label>
+                <label class="field">Books per night<input name="per_night" type="number" min="1" max="20" required disabled></label>
+              </fieldset>
+              <div class="connection-actions"><button class="primary-button" type="submit" disabled>Save book settings</button></div>
+            </form>
+            <p id="book-options-message" class="connection-message" role="status" aria-live="polite"></p>
+          </section>
           <section id="settings-uploads" class="settings-options" aria-labelledby="settings-uploads-title" hidden>
             <h2 id="settings-uploads-title">Uploads and sharing</h2>
             <p id="upload-folders-help" class="hint">These are paths inside Omnarr's container — mount the folders read-write first. Leave empty to turn uploads off.</p>

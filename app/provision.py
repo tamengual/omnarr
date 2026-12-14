@@ -230,9 +230,13 @@ def _storyteller(cfg):
     s = _src(cfg, "storyteller")
     with httpx.Client(base_url=s["url"].rstrip("/"), timeout=30) as c:
         r = c.post("/api/v2/token", data={"usernameOrEmail": s["admin_user"], "password": s["admin_password"]})
-        if r.status_code >= 400 or not r.json().get("access_token"):
+        if r.status_code in (401, 403):
             raise Failed("Storyteller didn't accept the admin login saved in Connections → Storyteller")
-        c.headers["Authorization"] = f"Bearer {r.json()['access_token']}"
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict) or not data.get("access_token"):
+            raise ValueError("Storyteller returned an invalid token response")
+        c.headers["Authorization"] = f"Bearer {data['access_token']}"
         yield c
 
 

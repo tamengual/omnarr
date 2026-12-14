@@ -1,4 +1,194 @@
+import json
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from app import normalize, notify, wanted
 from app.wanted import _rank, acceptable
+
+
+@pytest.mark.parametrize("title,author,credits,expected", [
+    ("Brave New World", "Aldous Huxley", ["Huxley Aldous Huxley Aldous Leonard"], True),
+    ("Brave New World", "Huxley Aldous Huxley Aldous Leonard", ["Aldous Huxley"], True),
+    ("Jane Eyre", "Charlotte Brontë", ["Bronte"], True),
+    ("Jane Eyre", "Bronte", ["Charlotte Brontë"], True),
+    ("Snowman", "Jo Nesbø", ["Nesbo"], True),
+    ("Solitude", "García Márquez", ["Garcia Marquez"], True),
+    ("Ice Princess", "Other Writer; Camilla Lackberg", ["Othername", "Läckberg"], True),
+    ("Short", "A. Li", ["B. Li"], True),
+    ("Short", "A. Li", ["Li Jones"], False),
+    ("Short", "Celeste Ng", ["Ng, Celeste"], True),
+    *(("Short", name, [name], True) for name in ("Celeste Ng", "Ng, Celeste", "Yiyun Li", "Amos Oz", "A. X")),
+    ("1984", "George Orwell", ["Orwell, George"], True),
+    ("1984", "George Orwell", ["Patryk Lapinski, Ewa Norman George Orwell"], True),
+    ("1984", "George Orwell", ["Patryk Lapinski", "George Orwell"], True),
+    ("1984", "George Orwell", ["Gaby Schneidereit"], False),
+    ("1984", "George Orwell", ["George Ehrenhaft"], False),
+    ("1984", "Orwell, George", ["George Ehrenhaft"], False),
+    ("Politics", "Roy Jenkins", ["Roy Hattersley"], False),
+    ("Poems", "Czesław Miłosz", ["Czeslaw Milosz"], True),
+    ("1984", "George Orwell", ["Orwellian"], False),
+    *(("1984", f"George Orwell {word}", [f"Anne Jones {word}"], False)
+      for word in """and von van der de la le editor editors translator translated foreword
+                     introduction narrator unknown author various""".split()),
+])
+def test_library_author_words(tmp_path, title, author, credits, expected):
+    index = tmp_path / "index.db"
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("CREATE TABLE works (id, kind, title, authors, formats, series_index)")
+        db.execute("INSERT INTO works VALUES ('id','book',?,?,?,NULL)", (title, json.dumps(credits), '["ebook"]'))
+    row = dict(work_id=None, title=title, author=author, format="ebook")
+    assert wanted._in_library(index, row) is expected
+    assert not wanted._in_library(index, dict(row, title="A Different Book"))
+    assert wanted._in_library(index, dict(row, work_id="id"))
+
+
+def test_fold_additional_letters():
+    assert normalize.fold("ŁĐıÞÐŒ") == "ldithdoe"
+
+
+@pytest.mark.parametrize("title,other", [
+    ("He Who Fights with Monsters 2", "He Who Fights with Monsters 3"),
+    ("Cellar Walker Wes, Book 1", "Cellar Walker Wes, Book 2"),
+    ("Sword Art Online, Vol. 1", "Sword Art Online, Vol. 2"),
+    ("Wings of Fire 1", "Wings of Fire 3"),
+    ("Wings of Fire 1", "Wings of Fire 3 (Unabridged)"),
+    ("Wings of Fire (Part One)", "Wings of Fire (Volume Twenty)"),
+    ("Wings of Fire (#2)", "Wings of Fire (#3)"),
+    ("Wings of Fire (First)", "Wings of Fire (Twentieth)"),
+    ("1984", "SparkNotes: 1984"),
+    ("1984", "1984 (Study Guide)"),
+])
+@pytest.mark.parametrize("work_id", [None, "id"])
+def test_wrong_volume_or_guide_veto_only_applies_to_fallback(tmp_path, title, other, work_id):
+    index = tmp_path / "index.db"
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("CREATE TABLE works (id, kind, title, authors, formats, series_index)")
+        db.execute("""INSERT INTO works VALUES ('id','book',?,'["A. Writer"]','["ebook"]',NULL)""", (other,))
+    row = dict(work_id=work_id, title=title, author="A. Writer", format="ebook")
+    assert wanted._in_library(index, row) is (work_id == "id")
+    assert not wanted._in_library(index, dict(row, format="audiobook"))
+
+
+def test_requested_title_itself_contains_analysis_of(tmp_path):
+    index = tmp_path / "index.db"
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("CREATE TABLE works (id, kind, title, authors, formats)")
+        db.execute("""INSERT INTO works VALUES ('id','book','The Analysis of Mind','["Bertrand Russell"]','["ebook"]')""")
+    row = dict(work_id=None, title="The Analysis of Mind", author="Bertrand Russell", format="ebook")
+    assert wanted._in_library(index, row)
+    assert not wanted._in_library(index, dict(row, author="Another Writer"))
+
+
+def test_library_ignores_conflicting_series_positions(tmp_path):
+    index = tmp_path / "index.db"
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("CREATE TABLE works (id, kind, title, authors, formats, series_index)")
+        db.execute("""INSERT INTO works VALUES ('source','book','Saga','["A. Writer"]','["audiobook"]',1),
+                                                 ('other','book','Saga','["A. Writer"]','["ebook"]',2)""")
+    row = dict(work_id="source", title="Saga", author="A. Writer", format="ebook")
+    assert wanted._in_library(index, row)
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("UPDATE works SET series_index=1")
+    assert wanted._in_library(index, row)
+
+
+def test_unmatched_download_pauses_after_one_retry(tmp_path, monkeypatch):
+    state = tmp_path / "state.db"
+    sent = []
+    monkeypatch.setattr(notify, "send", lambda *a, **kw: sent.append(a[2]))
+    monkeypatch.setattr(wanted.requests_, "shelfmark_enabled", lambda cfg: True)
+    monkeypatch.setattr(wanted, "_in_library", lambda *a: False)
+    monkeypatch.setattr(wanted.requests_, "shelfmark_activity", lambda cfg: {
+        "status": {"complete": {"first": {}, "second": {}, "third": {}}}})
+    monkeypatch.setattr(wanted, "_search_once", lambda *a: pytest.fail("unexpected search"))
+
+    def tick():
+        wanted.tick(None, state, None)
+        return wanted.list_all(state)[0]
+
+    def complete(copy):
+        wid = wanted.add(state, "1984", "George Orwell", "ebook", current=copy)
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("UPDATE wanted_books SET last_search=1 WHERE id=?", (wid,))
+        return tick()
+
+    assert complete("first")["status"] == "searching"
+    row = complete("second")
+    assert row["status"] == "attention" and row["tried"] == 2 and row["next_search"] is None
+    assert row["note"] == "downloaded twice but it never matched your library — check it"
+    assert tick()["status"] == "attention"
+    wanted.search_now(state, row["id"])
+    assert wanted.list_all(state)[0]["status"] == "searching"
+    assert complete("third")["status"] == "attention"
+    assert sent == ["request_attention"]
+    monkeypatch.setattr(wanted, "_in_library", lambda *a: True)
+    assert tick()["status"] == "done"
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("Brontë, Emily", "bronte"), ("Gabriel García Márquez", "marquez"), ("Jo Nesbø", "nesbo"),
+    ("Camilla La\u0308ckberg", "lackberg"), ("Ægir", "aegir"), ("Weiß", "weiss"),
+])
+def test_folded_surname(name, expected):
+    assert normalize.surname(name) == expected
+
+
+def test_existing_download_history_migrates_misses_and_repeated_tries(tmp_path):
+    state = tmp_path / "state.db"
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("CREATE TABLE wanted_books (id INTEGER PRIMARY KEY, note TEXT, tried TEXT, status TEXT DEFAULT 'searching')")
+        db.execute("""INSERT INTO wanted_books (note,tried) VALUES
+                      ('downloaded but never reached the library; trying another copy', '["x"]'),
+                      ('download error', '["y"]'), ('overwritten', '["a","b"]')""")
+        db.execute("""INSERT INTO wanted_books (status,tried) VALUES ('done', '["a","b","c"]')""")
+    with closing(wanted._con(state)) as db:
+        assert [r[0] for r in db.execute("SELECT unmatched FROM wanted_books ORDER BY id")] == [1, 0, 1, 0]
+
+
+def test_migrate_existing_counterpart_after_note_changed(tmp_path):
+    state = tmp_path / "state.db"
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("CREATE TABLE wanted_books (id INTEGER PRIMARY KEY, status, note, tried, unmatched DEFAULT 0)")
+        db.execute("CREATE TABLE counterparts (wanted_id)")
+        db.execute("INSERT INTO counterparts VALUES (1)")
+        db.execute("""INSERT INTO wanted_books (status,note,tried) VALUES
+                      ('searching','no acceptable copy yet','["x","y"]'),
+                      ('searching','no acceptable copy yet','[]')""")
+    with closing(wanted._con(state)) as db:
+        assert [tuple(r) for r in db.execute("SELECT auto_misses, unmatched FROM wanted_books ORDER BY id")] == [
+            (0, 1), (None, 0)]
+
+
+@pytest.mark.parametrize("owner", [None, 7])
+def test_repeat_request_revives_attention(tmp_path, monkeypatch, owner):
+    state = tmp_path / "state.db"
+    wid = wanted.add(state, "1984", "George Orwell", "ebook", account_id=owner)
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("UPDATE wanted_books SET status='attention', next_search=NULL, unmatched=2, note='check it'")
+    monkeypatch.setattr(wanted.time, "time", lambda: 12345)
+    assert wanted.add(state, "1984", "George Orwell", "ebook", account_id=42) == wid
+    row, = wanted.list_all(state)
+    assert (row["status"], row["next_search"], row["unmatched"]) == ("searching", 12345, 2)
+    assert row["account_id"] == (owner or 42) and not row["note"]
+
+
+def test_auto_search_streak_resets_on_download(tmp_path, monkeypatch):
+    state = tmp_path / "state.db"
+    wid = wanted.add(state, "Saltmarch", "Fred Halloran", "audiobook", provider="p", book_id="b", note="auto: test")
+    monkeypatch.setattr(wanted.requests_, "shelfmark_enabled", lambda cfg: True)
+    monkeypatch.setattr(wanted, "_in_library", lambda *a: False)
+    monkeypatch.setattr(wanted, "_route", lambda *a: ("builtin", None))
+    results = iter([[], [], [R("Saltmarch", sid="pick")], [], [], []])
+    monkeypatch.setattr(wanted.requests_, "book_releases", lambda *a: next(results))
+    monkeypatch.setattr(wanted.requests_, "book_download", lambda *a: None)
+    monkeypatch.setattr(wanted.requests_, "shelfmark_activity", lambda cfg: {"status": {"error": {"pick": {}}}})
+    for status in ["searching", "searching", "downloading", "searching", "searching", "searching", "parked"]:
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("UPDATE wanted_books SET next_search=0 WHERE id=?", (wid,))
+        wanted.tick(None, state, None)
+        assert wanted.list_all(state)[0]["status"] == status
 
 
 def R(title, fmt="m4b", size=500_000_000, lang="en", sid=None, seeders=5):
@@ -14,6 +204,75 @@ def test_rejects_series_packs_for_a_single_book():
     assert not ok(R("Dune (Books 1-6)"))
     assert not ok(R("Frank Herbert Collection", fmt="mp3"))
     assert not ok(R("Dune Chronicles 1-8", size=5_390_000_000))
+
+
+@pytest.mark.parametrize("label", ["Box Set", "Omnibus", "Books 1-5", "5 Books"])
+def test_rejects_bundle_releases(label):
+    assert not ok(R("Saltmarch: " + label), want="Saltmarch")
+
+
+@pytest.mark.parametrize("title,wrong,correct", [
+    ("Tales of the Moon Warden, Vol. 4", "Vol. 1", "Volume Four"),
+    ("Outlaws' Anecdotes: Volume 2", "Book 3", "Vol. 2"),
+])
+def test_release_must_not_conflict_with_explicit_volume(title, wrong, correct):
+    def accepts(marker):
+        listing = normalize.display_title(title) + " " + marker + " [m4b]"
+        return acceptable({"title": listing}, title, "audiobook", set())[0]
+
+    assert not accepts(wrong)
+    assert accepts(correct)
+    assert accepts("")
+
+
+@pytest.mark.parametrize("title,listing", [
+    ("Outlaws' Anecdotes Volume I", "Outlaws' Anecdotes Volume II"),
+    ("Tales of the Moon Warden, Vol. 4", "Tales of the Moon Warden, Vol. I"),
+])
+def test_roman_volume_veto(title, listing):
+    assert acceptable({"title": listing}, title, "audiobook", set()) == (False, "different volume")
+    assert acceptable({"title": normalize.display_title(title)}, title, "audiobook", set())[0]
+
+
+# Release matching is the 1.1.0 logic: a listing must carry the whole wanted title.
+def test_series_only_listing_is_not_a_specific_book():
+    want, author = "Starfall: The Ninth Beacon \u2013 The Covenant", "Mara Lynn Quill"
+    search = "Starfall - The Ninth Beacon - The Ascent Part 1 (2013) (Mara Lynn Quill) [CBR]"
+    promise = "Starfall - The Ninth Beacon - The Covenant Part 1 (2013) (Mara Lynn Quill) [CBR]"
+    assert not acceptable({"title": search}, want, "comic", set(), author)[0]
+    assert acceptable({"title": promise}, want, "comic", set(), author)[0]
+
+
+@pytest.mark.parametrize("want,author,listing", [
+    ("Nebulae", "Cal Sutton", "Nebulae Illustrated Edition - Cal Sutton"),
+    ("Nebulae", "Cal Sutton", "Cal Sutton - Nebulae (epub)"),
+    ("Misery", "Stefan Kingsley", "Misery [EPUB]"),
+])
+def test_edition_labelled_listing_still_matches(want, author, listing):
+    assert acceptable({"title": listing}, want, "ebook", set(), author)[0]
+
+
+@pytest.mark.parametrize("want,author,listing", [
+    ("Glass Haus: A Thriller", "T. K. Doyle", "Other Book: A Thriller - T. K. Doyle"),
+    ("Brave New World", "Aldous Huxley", "A Different Story - Aldous Huxley"),
+])
+def test_unrelated_listing_is_rejected(want, author, listing):
+    assert not acceptable({"title": listing}, want, "ebook", set(), author)[0]
+
+
+@pytest.mark.parametrize("listing", [
+    "Inés Montaño - The Glass Orchard [epub]",
+    "Ines Montano - The Glass Orchard [epub]",
+])
+def test_accented_author_in_listing_is_not_a_title_mismatch(listing):
+    assert acceptable({"title": listing}, "The Glass Orchard", "ebook", set(), "Inés Montaño")[0]
+
+
+def test_descriptor_alone_is_not_a_release_title():
+    assert not acceptable({"title": "Other Book: A Thriller - T. K. Doyle"}, "Glass Haus: A Thriller",
+                          "ebook", set(), "T. K. Doyle")[0]
+    assert not acceptable({"title": "Landfall: Special Edition - Irwin Ashby"}, "The Moon Cellar: Special Edition",
+                          "ebook", set(), "Irwin Ashby")[0]
 
 
 def test_accepts_the_single_book():

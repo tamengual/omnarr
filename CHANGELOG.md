@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 — 2026-12-14
+
+- **The other half of a book.** When a book shows up in only one format, Omnarr can keep looking for the other one (ebook for an audiobook, or the reverse). Settings → Book requests and read-alongs. Off by default. A daily limit and a cap on open searches keep it from flooding your download client, and it can slowly work through books you already had in one format. It skips study guides, foreign editions, box sets and bundles, samples, lectures, audio-only productions, reference books, and books you already own under another entry (including a shorter title or a series-prefixed one). It pauses when an index rebuild looks broken. A search that finds nothing three times, or nothing in 14 days, is parked; "Search again" retries it.
+- **Storyteller read-alongs start themselves.** Storyteller imports a new audiobook + ebook pair but waits for someone to press "process". Omnarr can start one at a time inside a time window you pick (for example overnight), with a nightly limit. Off by default. Failures and books Storyteller can't align are reported once rather than retried endlessly.
+- **Keep-looking no longer re-downloads books it already got.** It used to compare only the first author's last word, so a book filed under a garbled author name (common in Calibre) never counted as arrived, and a new copy was fetched every two days. Matching now handles reordered and garbled credits, accents (Brontë, Nesbø, Miłosz), and numbered volumes, and never counts a study guide as the book. A download labelled with a different volume number than the one you asked for is now skipped. If a finished download still doesn't match, Omnarr fetches one more copy at most, then marks the request "Needs attention" and tells you.
+
 ## 1.1.0 — 2026-12-04
 
 - **Music.** Omnarr now shows the music libraries from Jellyfin. Tagged albums play as one item, with their tracks as chapters. Untagged recordings, such as DJ sets, each appear as their own "mix". Everything plays in the built-in audio player, and each person resumes from their own place.

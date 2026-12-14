@@ -20,6 +20,24 @@ def test_different_books_same_series_stay_apart():
     assert normalize.same_book("Foundation", "Isaac Asimov", "Second Foundation", "Isaac Asimov") < 0.9
 
 
+def test_numbered_subtitles_veto_metadata_but_not_fuzzy_grouping():
+    one, two = "Sword Art Online 1: Aincrad", "Sword Art Online 2: Aincrad"
+    assert normalize.same_book(one, "Reki Kawahara", two, "Reki Kawahara") < 0.9
+    group, _ = group_books([U("calibre", "1", one), U("abs", "2", two)], [], [], [])
+    assert len(group.groups()) == 1
+
+
+def test_grouping_ignores_different_series_orders_and_names():
+    for title, author, series, other in [
+        ("Landfall", "Irwin Ashby", "Landfall", "Landfall"),
+        ("The Last Lantern", "Otis Scott Carr", "Warden's Saga", "Lantern Saga"),
+    ]:
+        ebook = U("calibre", "1", title, author, series=series, series_index=3)
+        audio = U("abs", "2", title, author, series=other, series_index=1)
+        group, _ = group_books([ebook, audio], [], [], [])
+        assert groups_of(group) == [["abs:2", "calibre:1"]]
+
+
 def test_storyteller_exact_keys_join_all_three():
     units = [
         U("calibre", "1", "Wool (Silo)", match={"epub_names": ["Wool (Silo) - Hugh Howey.epub"]}),

@@ -43,6 +43,18 @@ def test_wanted_by_title(client):
     assert c.post("/api/wanted", json={"format": "ebook"}).status_code == 400
 
 
+@pytest.mark.parametrize("path", ["/api/wanted", "/api/request/book/download"])
+def test_work_request_tracks_primary_author(client, monkeypatch, path):
+    c, main = client
+    work = {"id": "w", "title": "The Four-Wave Problem",
+            "authors": ["Ann Smith (Translator)", "Bo Smith", "Another Author"]}
+    monkeypatch.setattr(main.search, "work", lambda *args: work)
+    monkeypatch.setattr(main.requests_, "book_download", lambda cfg, rel: {"ok": True})
+    body = {"work": "w", "format": "ebook", "release": {"source": "fake", "source_id": "test"}}
+    assert c.post(path, json=body).status_code == 200
+    assert c.get("/api/wanted").json()["items"][0]["author"] == "Bo Smith"
+
+
 def test_comic_format_rules():
     assert wanted.shelfmark_type("comic") == "ebook" and wanted.shelfmark_type("audiobook") == "audiobook"
     ok, _ = wanted.acceptable({"title": "Avatar The Promise", "format": "cbz", "size": 80_000_000, "source_id": "a"},
