@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Keep-looking sees subtitled titles as arrived.** A book wanted as "A Parade of Horribles" was never counted as arrived when the library title was "A Parade of Horribles - Dungeon Crawler Carl, Book 8", so it would have been fetched again after two days. The library title's head before a " - " or ": " separator is now compared too, when what follows names a series or volume. The author and volume checks are unchanged, so another volume or another author still doesn't count.
+- **More foreign editions are skipped.** Listings with no language word were getting through, such as an Italian edition of Nemesis Games ending "L'esodo". Omnarr now also skips an elided article before a lowercase word (l'esodo, d'oro, dell'arte) and words such as edizione, edición, Ausgabe, uitgave, traduzione and Übersetzung. English titles with apostrophes (Ender's, O'Brien, D'Artagnan, L'Engle) are unaffected.
+
 ## 1.2.0 — 2026-12-14
 
 - **The other half of a book.** When a book shows up in only one format, Omnarr can keep looking for the other one (ebook for an audiobook, or the reverse). Settings → Book requests and read-alongs. Off by default. A daily limit and a cap on open searches keep it from flooding your download client, and it can slowly work through books you already had in one format. It skips study guides, foreign editions, box sets and bundles, samples, lectures, audio-only productions, reference books, and books you already own under another entry (including a shorter title or a series-prefixed one). It pauses when an index rebuild looks broken. A search that finds nothing three times, or nothing in 14 days, is parked; "Search again" retries it.

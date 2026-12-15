@@ -275,6 +275,39 @@ def test_descriptor_alone_is_not_a_release_title():
                           "ebook", set(), "Irwin Ashby")[0]
 
 
+def test_italian_edition_without_a_language_word_is_rejected():
+    listing = "James s. A. Corey - The Expanse (5) - Nemesis Games. L'esodo [EPUB]"
+    assert acceptable({"title": listing}, "Nemesis Games", "ebook", set(), "James S. A. Corey") == (False, "language")
+    assert acceptable({"title": "James s. A. Corey - The Expanse (5) - Nemesis Games [EPUB]"}, "Nemesis Games",
+                      "ebook", set(), "James S. A. Corey")[0]
+
+
+@pytest.mark.parametrize("suffix", [
+    "Il giardino d'oro", "Nemesis Games edizione italiana", "Nemesis Games - Edición española",
+    "Nemesis Games Deutsche Ausgabe", "Nemesis Games Nederlandse uitgave", "Nemesis Games traduzione di A. Rossi",
+    "Nemesis Games Übersetzung", "Nemesis Games (Italian Edition)", "L'abisso", "Storia dell'arte",
+])
+def test_foreign_edition_signals_are_rejected(suffix):
+    assert not acceptable({"title": "A. Writer - " + suffix + " [EPUB]"}, suffix, "ebook", set())[0]
+    assert not acceptable({"title": "A. Writer - Nemesis Games - " + suffix + " [EPUB]"}, "Nemesis Games",
+                          "ebook", set())[0]
+
+
+@pytest.mark.parametrize("want,listing", [
+    ("Ender's Game", "Orson Scott Card - Ender's Game [EPUB]"),
+    ("The Hitchhiker's Guide to the Galaxy", "Douglas Adams - The Hitchhiker's Guide to the Galaxy [EPUB]"),
+    ("The Hunt", "Flann O'Brien - The Hunt [EPUB]"),
+    ("The Hunt", "Louis L'Amour - The Hunt [EPUB]"),
+    ("A Wrinkle in Time", "Madeleine L'Engle - A Wrinkle in Time [EPUB]"),
+    ("D'Artagnan", "Alexandre Dumas - D'Artagnan [EPUB]"),
+    ("The Hunt", "A. Writer - The Hunt: D'Artagnan Romances [EPUB]"),
+    ("D'oh", "A. Writer - D'oh [EPUB]"),
+    ("The Hunt", "A. Writer - The Hunt (English Edition) [EPUB]"),
+])
+def test_english_apostrophes_are_not_foreign(want, listing):
+    assert acceptable({"title": listing}, want, "ebook", set())[0]
+
+
 def test_accepts_the_single_book():
     assert ok(R("Dune - Frank Herbert (Unabridged) [m4b]"))
     assert ok(R("Frank Herbert - Dune", fmt="mp3"))

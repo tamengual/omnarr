@@ -51,6 +51,13 @@ JUNK = re.compile(r"\b(summary|study guide|sparknotes|cliffs?notes|analysis of|w
 FOREIGN = re.compile(r"\b(german|deutsch|french|fran[cç]ais|traduction|italian[oa]?|ita|spanish|espa[nñ]ol|castellano|"
                      r"polski|polish|czech|russian|japanese|portugu[eê]se?|dutch|nederlands|svenska|swedish|"
                      r"h[oö]rbuch|vostfr)\b", re.I)
+# Foreign editions that name no language: an elided Romance article before a lowercase word ("L'esodo",
+# "d'oro", "dell'arte") or an edition word. The letter after the apostrophe must be lowercase so English
+# surnames (L'Engle, L'Amour, D'Artagnan, O'Brien) and possessives (Ender's) never match.
+FOREIGN_EDITION = re.compile(
+    r"(?-i:(?<![\w'’])(?:[LlDd]|dell|dall|nell|sull|coll)['’](?!oh\b)[a-zà-öø-ÿ])|"
+    r"\b(?:edizione|edici[oó]n|ausgabe|uitgave|traduzione|[üu]bersetzung)\b|"
+    r"\b(?:italian|spanish|german|french)\s+edition\b", re.I)
 # the wrong kind of thing for the format asked for (an album, a film, sheet music, a comic)
 WRONG_KIND = {
     "ebook": re.compile(r"\b(mp3|m4b|flac|audio ?book|unabridged|narrated|2160p|1080p|720p|blu-?ray|dvd|"
@@ -223,7 +230,7 @@ def acceptable(rel, want_title, fmt, tried, author=None):
     lang = (rel.get("language") or "").lower()
     if lang and lang not in ("en", "eng", "english"):
         return False, f"language {lang}"
-    if FOREIGN.search(t):
+    if FOREIGN.search(t) or FOREIGN_EDITION.search(t):
         return False, "language"
     if WRONG_KIND[fmt].search(t):
         return False, "wrong kind"
@@ -287,6 +294,23 @@ def _volume(work, formats):
     return fallback or normalize.volume_number(work["title"])
 
 
+# "A Parade of Horribles - Dungeon Crawler Carl, Book 8": the head before the separator is the book
+# when the tail only names its series or number. A plain subtitle ("Dune: Messiah") is another book.
+_HEAD_SEPARATOR = re.compile(r"\s+[-–—]\s+|:\s+")
+_SERIES_TAIL = re.compile(r"\b(?:series|saga|trilogy|novels?|chronicles|cycle|sequence)\b", re.I)
+
+
+def _title_head(title):
+    """The part before the first " - " / ": " when what follows names a series or volume, else None."""
+    parts = _HEAD_SEPARATOR.split(title or "", maxsplit=1)
+    if len(parts) != 2 or not parts[0].strip():
+        return None
+    number = normalize.volume_number(parts[1])
+    if (number and number.explicit) or _SERIES_TAIL.search(parts[1]):
+        return parts[0].strip()
+    return None
+
+
 def _in_library(index_path, row):
     con = search.connect(index_path)
     try:
@@ -315,8 +339,13 @@ def _in_library(index_path, row):
                 continue
             if author and not any(keys.agrees(normalize.author_keys(a)) for a in json.loads(r["authors"] or "[]")):
                 continue
-            if (normalize.volumes_agree(volume, _volume(r, fmts))
-                    and normalize.similarity(titles, normalize.variants(r["title"])) >= normalize.THRESHOLD):
+            if not normalize.volumes_agree(volume, _volume(r, fmts)):
+                continue
+            theirs = normalize.variants(r["title"])
+            head = _title_head(r["title"])
+            if head:
+                theirs = theirs + normalize.variants(head)
+            if normalize.similarity(titles, theirs) >= normalize.THRESHOLD:
                 return True
     finally:
         con.close()

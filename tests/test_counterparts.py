@@ -248,6 +248,30 @@ def test_wrapped_title_matches_in_both_paths(library, edition):
     assert run() == 0
 
 
+@pytest.mark.parametrize("edition", [
+    "A Parade of Horribles - Dungeon Crawler Carl, Book 8",
+    "A Parade of Horribles: Dungeon Crawler Carl, Book 8",
+    "A Parade of Horribles – A Dungeon Crawler Carl Novel",
+])
+def test_series_suffixed_library_title_counts_as_arrived(library, edition):
+    book, run, state = library
+    book(edition, authors=["Matt Dinniman"])
+    row = dict(work_id=None, title="A Parade of Horribles", author="Matt Dinniman", format="ebook")
+    assert wanted._in_library(state.parent / "index.db", row)
+    assert not wanted._in_library(state.parent / "index.db", dict(row, author="Other Writer"))
+
+
+@pytest.mark.parametrize("wanted_title,library_title", [
+    ("A Parade of Horribles, Book 7", "A Parade of Horribles - Dungeon Crawler Carl, Book 8"),
+    ("Dune", "Dune: Messiah"),
+])
+def test_head_match_still_refuses_other_volumes_and_subtitled_books(library, wanted_title, library_title):
+    book, run, state = library
+    book(library_title, authors=["Matt Dinniman"])
+    row = dict(work_id=None, title=wanted_title, author="Matt Dinniman", format="ebook")
+    assert not wanted._in_library(state.parent / "index.db", row)
+
+
 def test_different_numbers_before_the_same_subtitle(library):
     book, run, state = library
     title = "Sword Art Online 1: Aincrad"
