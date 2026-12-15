@@ -16,6 +16,7 @@ import threading
 import time
 from contextlib import asynccontextmanager, closing
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
@@ -739,6 +740,23 @@ def _book_changes(body):
                     raise HTTPException(400, f"Invalid Storyteller {field}")
             if updated["start"] == updated["end"]:
                 raise HTTPException(400, "Choose different start and end times for Storyteller")
+            if updated["early_from"]:
+                try:
+                    if datetime.strptime(updated["early_from"], "%H:%M").strftime("%H:%M") != updated["early_from"]:
+                        raise ValueError
+                except ValueError:
+                    raise HTTPException(400, "Invalid Storyteller early_from")
+                if updated["early_from"] == updated["start"] or autoalign._between(updated["early_from"], updated["start"], updated["end"]):
+                    raise HTTPException(400, "Choose an early start outside the Storyteller window")
+                if not updated["idle_url"]:
+                    raise HTTPException(400, "An early start needs the address that says when the computers are free")
+            if updated["idle_url"]:
+                try:
+                    parts = urlsplit(updated["idle_url"])
+                    if parts.scheme not in ("http", "https") or not parts.hostname or parts.port == 0 or len(updated["idle_url"]) > 500:
+                        raise ValueError
+                except ValueError:
+                    raise HTTPException(400, "Invalid Storyteller idle_url")
         changes[key] = json.dumps(updated)
     return changes
 

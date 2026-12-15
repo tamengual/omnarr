@@ -1,5 +1,7 @@
 """Start one eligible Storyteller alignment at a time through its admin API."""
+import json
 import sqlite3
+import time
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
@@ -10,8 +12,13 @@ from . import live, notify, provision
 from .connectors.base import ro_connect
 
 
+IDLE_TIMEOUT_S = 5
+
+
 def defaults():
-    return {"enabled": False, "start": "01:00", "end": "07:00", "since": date.today().isoformat(), "per_night": 4}
+    # early_from and idle_url are optional: with no early_from the window is exactly start..end.
+    return {"enabled": False, "start": "01:00", "end": "07:00", "since": date.today().isoformat(), "per_night": 4,
+            "early_from": "", "idle_url": ""}
 
 
 def _night(now, start, end):
@@ -22,6 +29,46 @@ def _night(now, start, end):
     if start > end and clock < end:
         return (now.date() - timedelta(days=1)).isoformat()
     return None
+
+
+def _between(clock, a, b):
+    """Is HH:MM `clock` in [a, b), where the span may wrap past midnight?"""
+    return a <= clock < b if a < b else clock >= a or clock < b
+
+
+def _early_night(now, start, end, early_from):
+    """The night an early start counts toward, or None when it is not the early period.
+
+    The early period runs from early_from until the regular window opens at `start`
+    (past midnight if need be). Its night is the date the regular window next opens, which
+    is the date _night() gives that window, so an evening start and the morning after share
+    one night, one per_night allowance and one "a book at a time" check."""
+    clock = now.strftime("%H:%M")
+    if (not early_from or early_from == start or _between(early_from, start, end)
+            or _between(clock, start, end) or not _between(clock, early_from, start)):
+        return None
+    return (now.date() + timedelta(days=clock >= start)).isoformat()
+
+
+def _free(url):
+    """True only if idle_url answers 200 with JSON {"free": true} within IDLE_TIMEOUT_S.
+
+    Anything else (no address, refused, timeout, error status, not JSON, free not true)
+    is just "not now": nothing is reported and nothing is used up."""
+    deadline = time.monotonic() + IDLE_TIMEOUT_S
+    try:
+        with httpx.stream("GET", url, timeout=IDLE_TIMEOUT_S, follow_redirects=False) as response:
+            if response.status_code != 200:
+                return False
+            body = b""
+            for chunk in response.iter_bytes():
+                body += chunk
+                if len(body) > 65536 or time.monotonic() > deadline:
+                    return False
+        answer = json.loads(body)
+    except Exception:
+        return False
+    return isinstance(answer, dict) and answer.get("free") is True
 
 
 def _inspect(db, since, pending, now):
@@ -172,6 +219,10 @@ def run(cfg, state_path, options, now=None):
     opts = {**defaults(), **options}
     now = now or datetime.now()
     night = _night(now, opts["start"], opts["end"])
+    early = False
+    if not night:
+        night = _early_night(now, opts["start"], opts["end"], opts["early_from"])
+        early = bool(night)
     if not night:
         return
     source = cfg.source("storyteller")
@@ -214,4 +265,8 @@ def run(cfg, state_path, options, now=None):
                                               SELECT uuid FROM autoalign_failures WHERE night>=? OR attempts>=2""", (night,))}
         uid, restore = _next_book(con, night, books, starts, failed)
         if uid:
+            # Between early_from and start a book starts only while the computers are free.
+            # Asked last, so nothing is called unless a book would otherwise start.
+            if early and not _free(opts["idle_url"]):
+                return
             return _process(cfg, state_path, con, uid, books[uid], night, restore)

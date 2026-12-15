@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Read-alongs can start in the evening, while the computers are free.** Storyteller alignments no longer have to wait for the overnight window. Set "Start early from" (for example 18:00) and the address of a "are the computers free?" check in Settings → Book requests and read-alongs; from then until the start time Omnarr starts a book only when that address answers within 5 seconds that nobody is using them. If the check can't be reached, says no, or gives an unreadable answer, Omnarr just waits for the next check, without an alert. From the start time to the stop time nothing changes. The nightly limit and the one-book-at-a-time rule count the evening and the following morning as one night. Off by default (leave "Start early from" empty).
+
 ## 1.2.1 — 2026-12-14
 
 - **Keep-looking sees subtitled titles as arrived.** A book wanted as "A Parade of Horribles" was never counted as arrived when the library title was "A Parade of Horribles - Dungeon Crawler Carl, Book 8", so it would have been fetched again after two days. The library title's head before a " - " or ": " separator is now compared too, when what follows names a series or volume. The author and volume checks are unchanged, so another volume or another author still doesn't count.

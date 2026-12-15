@@ -176,6 +176,9 @@
                 <label class="field">Stop starting new books at<input name="end" type="time" required disabled></label>
                 <label class="field">Imported on or after<input name="since" type="date" required disabled></label>
                 <label class="field">Books per night<input name="per_night" type="number" min="1" max="20" required disabled></label>
+                <label class="field">Start early from (optional)<input name="early_from" type="time" disabled></label>
+                <label class="field">Address that says when the computers are free (needed for an early start)<input name="idle_url" type="url" autocomplete="off" spellcheck="false" placeholder="http://…/idle" disabled></label>
+                <p class="hint">Between this time and the start time, a book starts only while that address answers that nobody is using the computers. During the start-to-stop window it starts regardless. The nightly limit and one-at-a-time rule cover the whole night from the early time. Leave the time empty to start only in the window.</p>
               </fieldset>
               <div class="connection-actions"><button class="primary-button" type="submit" disabled>Save book settings</button></div>
             </form>

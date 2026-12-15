@@ -418,3 +418,180 @@ def test_missing_start_checked_even_when_busy_and_at_limit(library):
     library.status("other", "QUEUED")
     library.run("2026-12-05 01:10", per_night=1)
     assert library.notices == ["Storyteller accepted A but never started it"]
+
+
+# ── early start: from `early_from`, only while the computers are free ────────────────────────
+import http.server  # noqa: E402
+import json  # noqa: E402
+import threading  # noqa: E402
+
+EARLY = dict(early_from="18:00", per_night=1)
+
+
+@pytest.fixture
+def gate():
+    """A stand-in for whisper-lb's /idle: answers whatever `reply` holds and counts the calls."""
+    reply = SimpleNamespace(status=200, body=json.dumps({"free": True, "machines": {}}).encode(), hits=0)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            reply.hits += 1
+            self.send_response(reply.status)
+            self.send_header("Content-Length", str(len(reply.body)))
+            self.end_headers()
+            self.wfile.write(reply.body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    reply.url = f"http://127.0.0.1:{server.server_port}/idle"
+    yield reply
+    server.shutdown()
+    server.server_close()
+
+
+def nights(lib):
+    with closing(sqlite3.connect(lib.state)) as con:
+        return con.execute("SELECT uuid, night FROM autoalign_starts ORDER BY rowid").fetchall()
+
+
+def test_evening_start_allowed_when_the_computers_are_free(library, gate):
+    lib = library
+    lib.book("A")
+    assert lib.run("2026-12-05 20:00", idle_url=gate.url, **EARLY) == "A"
+    assert gate.hits == 1 and lib.posts == ["/api/v2/books/A/process"]
+    assert not lib.notices
+
+
+@pytest.mark.parametrize("status,body", [
+    (200, b'{"free": false}'), (200, b'{"free": "true"}'), (200, b'{"machines": {}}'), (200, b'[true]'),
+    (200, b'not json'), (500, b'{"free": true}')])
+def test_evening_start_refused_unless_free_is_true(library, gate, status, body):
+    lib = library
+    lib.book("A")
+    gate.status, gate.body = status, body
+    assert lib.run("2026-12-05 20:00", idle_url=gate.url, **EARLY) is None
+    assert gate.hits == 1 and not lib.posts and not lib.notices
+
+
+def test_unreachable_gate_skips_quietly_and_costs_nothing(library, gate):
+    lib = library
+    lib.book("A")
+    dead = "http://127.0.0.1:9/idle"  # nothing listens on the discard port
+    assert lib.run("2026-12-05 20:00", idle_url=dead, **EARLY) is None
+    assert lib.run("2026-12-05 20:10", idle_url="", **EARLY) is None
+    assert not lib.posts and not lib.notices
+    assert lib.run("2026-12-05 20:20", idle_url=gate.url, **EARLY) == "A"  # the skipped checks used up nothing
+
+
+def test_gate_that_never_answers_gives_up_within_the_timeout(library, monkeypatch):
+    lib = library
+    lib.book("A")
+    import socket
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(1)
+    monkeypatch.setattr(autoalign, "IDLE_TIMEOUT_S", 0.5)
+    try:
+        assert lib.run("2026-12-05 20:00", idle_url=f"http://127.0.0.1:{silent.getsockname()[1]}/idle", **EARLY) is None
+    finally:
+        silent.close()
+    assert not lib.posts and not lib.notices
+
+
+def test_no_early_start_by_default_or_outside_the_early_hours(library, gate):
+    lib = library
+    lib.book("A")
+    assert lib.run("2026-12-05 20:00", idle_url=gate.url) is None  # no early_from: today's behaviour
+    assert lib.run("2026-12-05 17:59", idle_url=gate.url, **EARLY) is None
+    assert lib.run("2026-12-05 08:00", idle_url=gate.url, **EARLY) is None  # after the window closed
+    assert gate.hits == 0 and not lib.posts
+
+
+def test_the_gate_is_not_asked_during_the_regular_window(library, gate):
+    lib = library
+    lib.book("A")
+    gate.body = b'{"free": false}'
+    assert lib.run("2026-12-05 01:00", idle_url=gate.url, **EARLY) == "A"  # busy computers don't matter any more
+    assert gate.hits == 0
+
+
+def test_early_from_inside_the_window_is_ignored(library, gate):
+    lib = library
+    lib.book("A")
+    opts = dict(early_from="03:00", idle_url=gate.url, per_night=1)
+    assert lib.run("2026-12-05 08:00", **opts) is None and gate.hits == 0
+    assert lib.run("2026-12-05 03:00", **opts) == "A" and gate.hits == 0
+
+
+@pytest.mark.parametrize("at,start,end,expected", [
+    ("2026-12-05 17:59", "01:00", "07:00", None),
+    ("2026-12-05 18:00", "01:00", "07:00", "2026-12-06"),
+    ("2026-12-05 23:59", "01:00", "07:00", "2026-12-06"),
+    ("2026-12-06 00:30", "01:00", "07:00", "2026-12-06"),
+    ("2026-12-06 00:59", "01:00", "07:00", "2026-12-06"),
+    ("2026-12-06 01:00", "01:00", "07:00", None),  # the regular window's own date logic
+    # a window that itself crosses midnight keeps the date it opened on
+    ("2026-12-05 18:00", "22:00", "06:00", "2026-12-05"),
+    ("2026-12-05 21:59", "22:00", "06:00", "2026-12-05"),
+    ("2026-12-05 22:00", "22:00", "06:00", None)])
+def test_early_night_date_is_the_date_the_regular_window_will_use(at, start, end, expected):
+    now = datetime.fromisoformat(at)
+    assert autoalign._early_night(now, start, end, "18:00") == expected
+    if expected:
+        opens = datetime.combine(now.date() + timedelta(days=now.strftime("%H:%M") >= start), datetime.strptime(start, "%H:%M").time())
+        assert autoalign._night(opens, start, end) == expected  # the same night the window reports
+
+
+def test_evening_and_morning_share_one_night_across_midnight(library, gate):
+    lib = library
+    for uid in "ABC":
+        lib.book(uid)
+    opts = dict(idle_url=gate.url, early_from="18:00", per_night=2)
+    assert lib.run("2026-12-05 20:00", **opts) == "A"
+    lib.status("A", "ALIGNED")
+    assert lib.run("2026-12-06 00:30", **opts) == "B"  # after midnight, before the window
+    lib.status("B", "ALIGNED")
+    assert nights(lib) == [("A", "2026-12-06"), ("B", "2026-12-06")]
+    assert lib.run("2026-12-06 01:00", **opts) is None  # the night's two are spent
+    assert lib.run("2026-12-06 03:00", **opts) is None
+    assert lib.posts == ["/api/v2/books/A/process", "/api/v2/books/B/process"]
+    assert lib.run("2026-12-06 18:00", **opts) == "C"  # the next night starts fresh
+    assert nights(lib)[-1] == ("C", "2026-12-07")
+
+
+def test_morning_still_gets_its_share_when_the_evening_used_part(library, gate):
+    lib = library
+    for uid in "ABC":
+        lib.book(uid)
+    opts = dict(idle_url=gate.url, early_from="18:00", per_night=2)
+    assert lib.run("2026-12-05 22:00", **opts) == "A"
+    lib.status("A", "ALIGNED")
+    assert lib.run("2026-12-06 01:00", **opts) == "B"
+    lib.status("B", "ALIGNED")
+    assert lib.run("2026-12-06 02:00", **opts) is None
+
+
+def test_one_book_at_a_time_covers_the_evening_and_the_morning(library, gate):
+    lib = library
+    lib.book("A")
+    lib.book("B")
+    opts = dict(idle_url=gate.url, early_from="18:00", per_night=5)
+    assert lib.run("2026-12-05 20:00", **opts) == "A"
+    lib.status("A", "PROCESSING")
+    assert lib.run("2026-12-05 21:00", **opts) is None  # still aligning
+    assert lib.run("2026-12-06 01:00", **opts) is None
+    assert lib.run("2026-12-06 05:00", **opts) is None
+    lib.status("A", "ALIGNED")
+    assert lib.run("2026-12-06 05:10", **opts) == "B"
+
+
+def test_busy_evening_does_not_hold_back_the_morning(library, gate):
+    lib = library
+    lib.book("A")
+    gate.body = b'{"free": false}'
+    opts = dict(idle_url=gate.url, early_from="18:00", per_night=1)
+    assert lib.run("2026-12-05 20:00", **opts) is None and gate.hits == 1
+    assert lib.run("2026-12-06 01:00", **opts) == "A" and gate.hits == 1

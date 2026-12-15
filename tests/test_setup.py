@@ -35,7 +35,8 @@ def test_book_options_defaults_save_and_validation(client):
     assert options["counterparts"] == {"enabled": False, "per_day": 3, "backfill": True, "max_open": 10}
     assert options["autoalign"] == main.autoalign.defaults()
     values = {"counterparts": {"enabled": True, "backfill": False, "per_day": 2, "max_open": 5},
-              "autoalign": {"enabled": True, "start": "22:00", "end": "04:00", "since": "2026-03-01", "per_night": 1}}
+              "autoalign": {"enabled": True, "start": "22:00", "end": "04:00", "since": "2026-03-01", "per_night": 1,
+                            "early_from": "", "idle_url": ""}}
     assert c.post("/api/setup/options", json=values).json()["ok"]
     for invalid in ({"autoalign": {"start": "24:00"}}, {"autoalign": {"since": "2026-02-30"}},
                     {"counterparts": {"max_open": 0}}, {"counterparts": {"enabled": "false"}},
@@ -44,6 +45,25 @@ def test_book_options_defaults_save_and_validation(client):
     assert main._book_options() == values
     saved = c.get("/api/setup/apps").json()["options"]
     assert all(saved[k] == v for k, v in values.items())
+
+
+def test_early_start_settings(client):
+    c, main = client
+    assert main._book_options()["autoalign"]["early_from"] == "" and main._book_options()["autoalign"]["idle_url"] == ""
+    html = (Path(main.__file__).parent / "static/index.html").read_text(encoding="utf8")
+    assert re.search(r'<input name="early_from" type="time"', html) and re.search(r'<input name="idle_url" type="url"', html)
+    good = {"early_from": "18:00", "idle_url": "http://192.168.4.170:8090/idle"}  # window is the default 01:00-07:00
+    for invalid in ({"early_from": "25:00", "idle_url": good["idle_url"]}, {"early_from": "6pm", "idle_url": good["idle_url"]},
+                    {"early_from": "01:00", "idle_url": good["idle_url"]}, {"early_from": "03:00", "idle_url": good["idle_url"]},
+                    {"early_from": "18:00", "idle_url": ""}, {"early_from": "18:00", "idle_url": "ftp://x/idle"},
+                    {"early_from": "18:00", "idle_url": "not a url"}, {"early_from": 18}, {"idle_url": 5}):
+        assert c.post("/api/setup/options", json={"autoalign": invalid}).status_code == 400, invalid
+    assert main._book_options()["autoalign"]["early_from"] == ""
+    assert c.post("/api/setup/options", json={"autoalign": good}).json()["ok"]
+    saved = main._book_options()["autoalign"]
+    assert saved["early_from"] == "18:00" and saved["idle_url"] == good["idle_url"] and saved["start"] == "01:00"
+    assert c.post("/api/setup/options", json={"autoalign": {"early_from": ""}}).json()["ok"]  # off again
+    assert main._book_options()["autoalign"]["early_from"] == ""
 
 
 @pytest.mark.parametrize("group,key,limit", [
