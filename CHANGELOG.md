@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.1 — 2026-12-14
 
 - **Keep-looking sees subtitled titles as arrived.** A book wanted as "A Parade of Horribles" was never counted as arrived when the library title was "A Parade of Horribles - Dungeon Crawler Carl, Book 8", so it would have been fetched again after two days. The library title's head before a " - " or ": " separator is now compared too, when what follows names a series or volume. The author and volume checks are unchanged, so another volume or another author still doesn't count.
 - **More foreign editions are skipped.** Listings with no language word were getting through, such as an Italian edition of Nemesis Games ending "L'esodo". Omnarr now also skips an elided article before a lowercase word (l'esodo, d'oro, dell'arte) and words such as edizione, edición, Ausgabe, uitgave, traduzione and Übersetzung. English titles with apostrophes (Ender's, O'Brien, D'Artagnan, L'Engle) are unaffected.
